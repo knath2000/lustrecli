@@ -127,6 +127,57 @@ extension StaticProviderResolver {
         return nil
     }
 
+    func resolveStreamCash(url: URL) async throws -> ProviderResolution {
+        let pageHeaders = [
+            "User-Agent": NetworkConstants.chromeUserAgent,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        ]
+        let page = try await checkedRequest(ProviderHTTPRequest(url: url, headers: pageHeaders))
+        guard isExactHost(page.finalURL.host, domains: ["streamcash.to"]) else {
+            throw ProviderResolverError.invalidURL
+        }
+        guard let encoded = htmlValue(#"__PCr\s*=\s*['"]([^'"]+)['"]"#, page.body),
+              let data = Self.decodeStreamCashBase64(encoded),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let source = object["src"] as? String,
+              let master = URL(string: source, relativeTo: page.finalURL)?.absoluteURL,
+              master.scheme?.lowercased() == "https",
+              URLSafetyPolicy.isAllowed(master) else {
+            throw ProviderResolverError.noMediaFound
+        }
+        // StreamCash serves the playlist/segments without a referer; keep UA + referer anyway.
+        let headers = [
+            "User-Agent": NetworkConstants.chromeUserAgent,
+            "Referer": url.absoluteString,
+            "Accept": "*/*"
+        ]
+        let qualities: [ResolvedQuality]
+        if master.pathExtension.lowercased() == "m3u8" {
+            qualities = try await hlsQualities(master: master, headers: headers, method: "StreamCash player config + HLS")
+        } else {
+            qualities = [ResolvedQuality(label: "Video", url: master, headers: headers, resolutionMethod: "StreamCash player config", mediaKind: .direct)]
+        }
+        let title = htmlValue(#"<title[^>]*>(.*?)</title>"#, page.body)?
+            .replacingOccurrences(of: #"\s+(?:[|—-]\s*)?StreamCash.*$"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return ProviderResolution(
+            sourcePageURL: url, provider: .streamCash,
+            title: (title?.isEmpty == false) ? title : "StreamCash Video",
+            thumbnailURL: htmlValue(#"<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']"#, page.body).flatMap(URL.init(string:)),
+            qualities: qualities,
+            trace: ["Resolved StreamCash player config.", "Parsed \(qualities.count) HLS quality option\(qualities.count == 1 ? "" : "s")."]
+        )
+    }
+
+    static func decodeStreamCashBase64(_ value: String) -> Data? {
+        var normalized = value
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = normalized.count % 4
+        if remainder != 0 { normalized += String(repeating: "=", count: 4 - remainder) }
+        return Data(base64Encoded: normalized)
+    }
+
     private func hlsQualities(master: URL, headers: [String: String], method: String) async throws -> [ResolvedQuality] {
         let page = try await checkedRequest(ProviderHTTPRequest(url: master, headers: headers))
         guard page.finalURL.scheme?.lowercased() == "https" else { throw ProviderResolverError.invalidURL }

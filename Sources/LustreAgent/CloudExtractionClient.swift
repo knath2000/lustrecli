@@ -179,6 +179,7 @@ private struct CloudResolution: Decodable {
         case "mixdrop": .mixDrop
         case "streamtape": .streamTape
         case "luluvdo", "lulustream", "luluvid", "luluvido", "lplaygo": .luluStream
+        case "streamcash": .streamCash
         case "vidara": .vidara
         case "pornhub": .pornHub
         case "yt-dlp": .ytDlp

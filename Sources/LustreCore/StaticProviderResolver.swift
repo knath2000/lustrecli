@@ -120,6 +120,9 @@ public struct StaticProviderResolver: Sendable {
         if trustedProvider == .luluStream || Self.isLuluStreamHost(url.host) {
             return try await resolveLulu(url: url)
         }
+        if trustedProvider == .streamCash || isExactHost(url.host, domains: ["streamcash.to"]) {
+            return try await resolveStreamCash(url: url)
+        }
         if isMyDaddyHost(url.host) {
             return try await resolveMyDaddy(url: url)
         }

@@ -162,8 +162,8 @@ public actor AgentService {
         self.hlsMaterializer = hlsMaterializer ?? { resolution, quality, directory, onProgress in
             // LuluStream's CDN rejects ffmpeg's TLS/HTTP fingerprint with 403 while URLSession is
             // accepted, so fetch those segments over URLSession and mux locally.
-            if resolution.provider == .luluStream {
-                fputs("HLS materializer: luluStream via URLSession\n", stderr)
+            if resolution.provider == .luluStream || resolution.provider == .streamCash {
+                fputs("HLS materializer: \(resolution.provider.rawValue) via URLSession\n", stderr)
                 return try await URLSessionHLSMaterializer.materialize(
                     resolution: resolution, quality: quality, directory: directory, onProgress: onProgress
                 )

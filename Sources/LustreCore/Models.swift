@@ -70,6 +70,7 @@ public enum ProviderKind: String, Codable, Sendable {
     case mixDrop
     case streamTape
     case luluStream
+    case streamCash
     case vidara
     case pornHub = "pornhub"
     case ytDlp = "yt-dlp"
