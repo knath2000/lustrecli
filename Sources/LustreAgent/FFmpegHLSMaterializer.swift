@@ -153,7 +153,7 @@ enum FFmpegHLSMaterializer {
         }
     }
 
-    private static func ffmpegExecutable() throws -> URL {
+    static func ffmpegExecutable() throws -> URL {
         for path in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
         where FileManager.default.isExecutableFile(atPath: path) {
             return URL(fileURLWithPath: path)
@@ -180,13 +180,13 @@ enum FFmpegHLSMaterializer {
         return duration > 0 ? duration : nil
     }
 
-    private static func sanitizedFilename(_ raw: String) -> String {
+    static func sanitizedFilename(_ raw: String) -> String {
         let value = raw.replacingOccurrences(of: #"[^A-Za-z0-9._ -]+"#, with: "-", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty ? "Lustre Video" : String(value.prefix(160))
     }
 
-    private static func uniqueURL(_ preferred: URL) -> URL {
+    static func uniqueURL(_ preferred: URL) -> URL {
         guard FileManager.default.fileExists(atPath: preferred.path) else { return preferred }
         for number in 2...10_000 {
             let candidate = preferred.deletingPathExtension()

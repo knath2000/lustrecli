@@ -159,7 +159,27 @@ public actor AgentService {
         self.googleDriveClient = GoogleDriveClient()
         self.destinationSecrets = destinationSecrets
         self.remoteDownloader = remoteDownloader ?? AgentService.uploadToWebDAV
-        self.hlsMaterializer = hlsMaterializer ?? FFmpegHLSMaterializer.materialize
+        self.hlsMaterializer = hlsMaterializer ?? { resolution, quality, directory, onProgress in
+            // LuluStream's CDN rejects ffmpeg's TLS/HTTP fingerprint with 403 while URLSession is
+            // accepted, so fetch those segments over URLSession and mux locally.
+            if resolution.provider == .luluStream {
+                fputs("HLS materializer: luluStream via URLSession\n", stderr)
+                return try await URLSessionHLSMaterializer.materialize(
+                    resolution: resolution, quality: quality, directory: directory, onProgress: onProgress
+                )
+            }
+            do {
+                return try await FFmpegHLSMaterializer.materialize(
+                    resolution: resolution, quality: quality, directory: directory, onProgress: onProgress
+                )
+            } catch {
+                // Fallback for other CDNs that accept URLSession but not ffmpeg's network stack.
+                fputs("HLS materializer: ffmpeg failed (\(error.localizedDescription)); trying URLSession\n", stderr)
+                return try await URLSessionHLSMaterializer.materialize(
+                    resolution: resolution, quality: quality, directory: directory, onProgress: onProgress
+                )
+            }
+        }
         self.pornHubAuth = pornHubAuth
         self.allPornStreamCapture = allPornStreamCapture
         self.allPornStreamHTML = allPornStreamHTML
