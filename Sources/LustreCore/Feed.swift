@@ -303,7 +303,7 @@ public struct FeedService: Sendable {
 }
 
 public enum OnlyFan420FeedParser {
-    private static let hosts = ["luluvid.com", "luluvdo.com", "lulustream.com", "vidara.so", "playmogo.com", "doodstream.com", "dood.wf"]
+    private static let hosts = ["lplaygo.com", "luluvido.com", "luluvid.com", "luluvdo.com", "lulustream.com", "vidara.so", "playmogo.com", "doodstream.com", "dood.wf"]
     public static let pageSize = 50
 
     public static func parse(html: String, page: Int = 1) -> FeedPage {

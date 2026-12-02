@@ -117,7 +117,7 @@ public struct StaticProviderResolver: Sendable {
         if trustedProvider == .vidara || isExactHost(url.host, domains: ["vidara.so"]) {
             return try await resolveVidara(url: url)
         }
-        if trustedProvider == .luluStream || isExactHost(url.host, domains: ["luluvid.com", "luluvdo.com", "lulustream.com"]) {
+        if trustedProvider == .luluStream || Self.isLuluStreamHost(url.host) {
             return try await resolveLulu(url: url)
         }
         if isMyDaddyHost(url.host) {
@@ -496,6 +496,30 @@ public struct StaticProviderResolver: Sendable {
     public static func isPMVHavenSourceURL(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https", isPMVHavenHost(url.host) else { return false }
         return url.path.hasPrefix("/video/") || url.path.hasPrefix("/videos/")
+    }
+
+    /// Hosts that serve the LuluStream wrapper/embed player. `lplaygo.com` is the current
+    /// canonical host (`lulustream.com` 301-redirects to it) and `luluvido.com` is a live mirror;
+    /// the legacy `luluvid.com`/`luluvdo.com` hosts no longer resolve.
+    public static let luluStreamHosts = [
+        "lplaygo.com", "luluvido.com", "lulustream.com", "luluvid.com", "luluvdo.com"
+    ]
+
+    public static func isLuluStreamHost(_ host: String?) -> Bool {
+        guard let host = host?.lowercased() else { return false }
+        return luluStreamHosts.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    /// Ordered hosts to try for a LuluStream page: the URL's own host first (when it is a known
+    /// LuluStream host), then the live canonical hosts as fallbacks.
+    public static func luluStreamPageHosts(from url: URL) -> [String] {
+        let host = url.host?.lowercased().replacingOccurrences(of: "www.", with: "") ?? ""
+        var hosts: [String] = []
+        if luluStreamHosts.contains(host) { hosts.append(host) }
+        for candidate in luluStreamHosts where !hosts.contains(candidate) {
+            hosts.append(candidate)
+        }
+        return hosts
     }
 
     private static func makeRandomSuffix() -> String {

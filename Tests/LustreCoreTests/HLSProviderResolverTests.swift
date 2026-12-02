@@ -62,14 +62,14 @@ final class HLSProviderResolverTests: XCTestCase {
         """#
         let resolver = StaticProviderResolver(requestFetch: { request in
             switch request.url.host {
-            case "luluvid.com": HTTPPage(body: "<title>Lulu Fixture</title>", finalURL: request.url, statusCode: 200)
-            case "luluvdo.com": HTTPPage(body: embedBody, finalURL: request.url, statusCode: 200)
+            case "lplaygo.com": HTTPPage(body: "<title>Lulu Fixture</title>\n\(embedBody)", finalURL: request.url, statusCode: 200)
             default: HTTPPage(body: "#EXTM3U", finalURL: request.url, statusCode: 200)
             }
         })
 
-        let result = try await resolver.resolve(url: URL(string: "https://luluvdo.com/e/fixture")!)
+        let result = try await resolver.resolve(url: URL(string: "https://lplaygo.com/d/fixture")!)
 
+        XCTAssertEqual(result.provider, .luluStream)
         XCTAssertEqual(result.qualities.first?.url.absoluteString, "https://media.example/master.m3u8")
     }
 
@@ -80,17 +80,65 @@ final class HLSProviderResolverTests: XCTestCase {
         ] {
             let resolver = StaticProviderResolver(requestFetch: { request in
                 switch request.url.host {
-                case "luluvid.com": HTTPPage(body: "<title>Lulu Fixture</title>", finalURL: request.url, statusCode: 200)
-                case "luluvdo.com": HTTPPage(body: embedBody, finalURL: request.url, statusCode: 200)
+                case "lplaygo.com": HTTPPage(body: embedBody, finalURL: request.url, statusCode: 200)
                 default: HTTPPage(body: "#EXTM3U", finalURL: request.url, statusCode: 200)
                 }
             })
-            let result = try await resolver.resolve(url: URL(string: "https://lulustream.com/d/abc_123")!)
+            let result = try await resolver.resolve(url: URL(string: "https://lplaygo.com/d/abc_123")!)
             XCTAssertEqual(result.provider, .luluStream)
-            XCTAssertEqual(result.sourcePageURL.absoluteString, "https://luluvdo.com/e/abc_123")
-            XCTAssertEqual(result.qualities.first?.headers["Referer"], "https://luluvdo.com/e/abc_123")
+            XCTAssertEqual(result.sourcePageURL.absoluteString, "https://lplaygo.com/e/abc_123")
+            XCTAssertEqual(result.qualities.first?.headers["Referer"], "https://lplaygo.com/e/abc_123")
             XCTAssertEqual(result.qualities.first?.mediaKind, .hls)
         }
+    }
+
+    func testLuluIgnoresStrayEvalBeforePackedPlayer() async throws {
+        // LuluStream injects `eval('debugger;')` before the real p.a.c.k.e.r config; the packed
+        // locator must not lock onto that first `eval(` and give up.
+        let embedBody = """
+        <script>setInterval(function(){ eval('debugger;'); }, 50);</script>
+        <script>eval(function(p,a,c,k,e,d){return p}('0("v").1({2:[{3:"4"}]});',36,5,'jwplayer|setup|sources|file|https://media.example/master.m3u8'.split('|')))</script>
+        """
+        let resolver = StaticProviderResolver(requestFetch: { request in
+            HTTPPage(body: embedBody, finalURL: request.url, statusCode: 200)
+        })
+
+        let result = try await resolver.resolve(url: URL(string: "https://lplaygo.com/d/abc_123")!)
+
+        XCTAssertEqual(result.qualities.first?.url.absoluteString, "https://media.example/master.m3u8")
+    }
+
+    func testLuluFallsBackToLiveHostWhenLegacyHostFails() async throws {
+        struct DeadHost: Error {}
+        let resolver = StaticProviderResolver(requestFetch: { request in
+            if request.url.host == "luluvdo.com" { throw DeadHost() }
+            return HTTPPage(body: #"file:"https://media.example/master.m3u8""#, finalURL: request.url, statusCode: 200)
+        })
+
+        let result = try await resolver.resolve(url: URL(string: "https://luluvdo.com/e/abc_123")!)
+
+        XCTAssertEqual(result.provider, .luluStream)
+        XCTAssertEqual(result.qualities.first?.url.absoluteString, "https://media.example/master.m3u8")
+    }
+
+    func testLuluReadsJavaScriptTitleAndCdnThumbnail() async throws {
+        let wrapper = """
+        <html><head>
+        <meta http-equiv="X-UA-Compatible" content="IE=edge">
+        <title>Loading...</title>
+        <script>document.title = "Anissa Miller \\u002d Lulustream.mp4";</script>
+        </head><body><img src="https://img.lulustream.co/1hiumug1bp4u_t.jpg"></body></html>
+        """
+        let resolver = StaticProviderResolver(requestFetch: { request in
+            request.url.path.hasPrefix("/e/")
+                ? HTTPPage(body: #"file:"https://media.example/master.m3u8""#, finalURL: request.url, statusCode: 200)
+                : HTTPPage(body: wrapper, finalURL: request.url, statusCode: 200)
+        })
+
+        let result = try await resolver.resolve(url: URL(string: "https://lplaygo.com/d/1hiumug1bp4u")!)
+
+        XCTAssertEqual(result.title, "Anissa Miller")
+        XCTAssertEqual(result.thumbnailURL?.absoluteString, "https://img.lulustream.co/1hiumug1bp4u_t.jpg")
     }
 
     func testOldResolvedQualityDefaultsToDirect() throws {

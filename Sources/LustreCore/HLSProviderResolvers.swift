@@ -25,27 +25,98 @@ extension StaticProviderResolver {
 
     func resolveLulu(url: URL) async throws -> ProviderResolution {
         guard let code = luluFileCode(url) else { throw ProviderResolverError.invalidURL }
-        let wrapper = URL(string: "https://luluvid.com/d/\(code)")!
-        let embed = URL(string: "https://luluvdo.com/e/\(code)")!
-        let wrapperPage = try await checkedRequest(ProviderHTTPRequest(url: wrapper, headers: providerHeaders(referer: "https://luluvid.com")))
-        guard isExactHost(wrapperPage.finalURL.host, domains: ["luluvid.com", "luluvdo.com", "lulustream.com"]) else {
+        var lastError: Error = ProviderResolverError.noMediaFound
+        for host in Self.luluStreamPageHosts(from: url) {
+            do {
+                return try await resolveLulu(code: code, host: host)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as ProviderResolverError {
+                // A browser challenge on one host is authoritative for the provider.
+                if case .cloudflareChallenge = error { throw error }
+                lastError = error
+            } catch {
+                // Network/DNS failure (e.g. a retired legacy host) — try the next host.
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    private func resolveLulu(code: String, host: String) async throws -> ProviderResolution {
+        let base = "https://\(host)"
+        let wrapper = URL(string: "\(base)/d/\(code)")!
+        let embed = URL(string: "\(base)/e/\(code)")!
+        let wrapperPage = try await checkedRequest(ProviderHTTPRequest(url: wrapper, headers: providerHeaders(referer: base)))
+        guard StaticProviderResolver.isLuluStreamHost(wrapperPage.finalURL.host) else {
             throw ProviderResolverError.invalidURL
         }
-        let embedPage = try await checkedRequest(ProviderHTTPRequest(url: embed, headers: providerHeaders(referer: "https://luluvid.com")))
-        guard isExactHost(embedPage.finalURL.host, domains: ["luluvid.com", "luluvdo.com", "lulustream.com"]),
+        let embedPage = try await checkedRequest(ProviderHTTPRequest(url: embed, headers: providerHeaders(referer: base)))
+        guard StaticProviderResolver.isLuluStreamHost(embedPage.finalURL.host),
               let raw = luluM3U8(embedPage.body),
               let master = URL(string: raw, relativeTo: embedPage.finalURL)?.absoluteURL,
               master.scheme?.lowercased() == "https",
               URLSafetyPolicy.isAllowed(master) else { throw ProviderResolverError.noMediaFound }
-        let mediaHeaders = providerHeaders(referer: embed.absoluteString)
+        let mediaHeaders = providerHeaders(referer: embedPage.finalURL.absoluteString)
         let qualities = try await hlsQualities(master: master, headers: mediaHeaders, method: "Lulu packed player + HLS")
         return ProviderResolution(
             sourcePageURL: embed, provider: .luluStream,
-            title: htmlValue(#"<title[^>]*>(.*?)</title>"#, wrapperPage.body) ?? "LuluStream Video",
-            thumbnailURL: htmlValue(#"<meta[^>]+(?:property=["']og:image["'][^>]+content|content)=["']([^"']+)["']"#, wrapperPage.body).flatMap(URL.init(string:)),
+            title: luluTitle(wrapperPage.body),
+            thumbnailURL: luluThumbnail(wrapperPage.body).flatMap(URL.init(string:)),
             qualities: qualities,
             trace: ["Resolved Lulu wrapper metadata and embed player.", "Parsed \(qualities.count) HLS quality option\(qualities.count == 1 ? "" : "s")."]
         )
+    }
+
+    /// LuluStream serves a static `<title>Loading...</title>` and sets the real title from
+    /// JavaScript, so prefer a `document.title = "..."` assignment (decoding `\uXXXX` escapes).
+    private func luluTitle(_ html: String) -> String {
+        if let assigned = htmlValue(#"document\.title\s*=\s*["'](.+?)["']\s*;"#, html), !assigned.isEmpty {
+            return luluCleanTitle(assigned)
+        }
+        if let raw = htmlValue(#"<title[^>]*>(.*?)</title>"#, html),
+           !raw.isEmpty, raw.lowercased() != "loading..." {
+            return luluCleanTitle(raw)
+        }
+        return "LuluStream Video"
+    }
+
+    private func luluCleanTitle(_ value: String) -> String {
+        var title = luluDecodeUnicodeEscapes(value).trimmingCharacters(in: .whitespacesAndNewlines)
+        for suffix in [" - Lulustream.mp4", " - Lulustream", ".mp4"]
+        where title.lowercased().hasSuffix(suffix.lowercased()) {
+            title = String(title.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            break
+        }
+        return title.isEmpty ? "LuluStream Video" : title
+    }
+
+    private func luluDecodeUnicodeEscapes(_ value: String) -> String {
+        guard value.contains("\\u") else { return value }
+        guard let regex = try? NSRegularExpression(pattern: #"\\u([0-9a-fA-F]{4})"#) else { return value }
+        var result = value
+        let matches = regex.matches(in: value, range: NSRange(value.startIndex..., in: value))
+        for match in matches.reversed() {
+            guard let full = Range(match.range, in: result),
+                  let hex = Range(match.range(at: 1), in: result),
+                  let code = UInt32(result[hex], radix: 16),
+                  let scalar = Unicode.Scalar(code) else { continue }
+            result.replaceSubrange(full, with: String(Character(scalar)))
+        }
+        return result
+    }
+
+    /// LuluStream pages rarely expose `og:image`; fall back to their CDN thumbnail.
+    private func luluThumbnail(_ html: String) -> String? {
+        let patterns = [
+            #"<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']"#,
+            #"<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']"#,
+            #"(https?://img\.(?:lulustream\.co|lulucdn\.com)/[^"'\s<]+\.jpg)"#
+        ]
+        for pattern in patterns {
+            if let value = htmlValue(pattern, html), !value.isEmpty { return value }
+        }
+        return nil
     }
 
     private func hlsQualities(master: URL, headers: [String: String], method: String) async throws -> [ResolvedQuality] {
@@ -102,7 +173,9 @@ extension StaticProviderResolver {
     }
 
     private func extractPackedBlock(_ html: String) -> String? {
-        guard let start = html.range(of: "eval(") else { return nil }
+        // Pages can contain unrelated `eval(...)` calls before the player config (LuluStream
+        // injects `eval('debugger;')`), so anchor on the p.a.c.k.e.r `eval(function` signature.
+        guard let start = html.range(of: "eval(function") ?? html.range(of: "eval(") else { return nil }
         let open = html.index(start.lowerBound, offsetBy: 4)
         var depth = 1
         var quote: Character?
