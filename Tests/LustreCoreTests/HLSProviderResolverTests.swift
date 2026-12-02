@@ -141,6 +141,24 @@ final class HLSProviderResolverTests: XCTestCase {
         XCTAssertEqual(result.thumbnailURL?.absoluteString, "https://img.lulustream.co/1hiumug1bp4u_t.jpg")
     }
 
+    func testLuluQualityHeadersOmitAcceptLanguage() async throws {
+        // The LuluStream CDN's WAF returns 403 for any request carrying Accept-Language, so the
+        // ffmpeg-facing quality headers must not include it.
+        let resolver = StaticProviderResolver(requestFetch: { request in
+            request.url.path.hasPrefix("/e/")
+                ? HTTPPage(body: #"file:"https://media.example/master.m3u8""#, finalURL: request.url, statusCode: 200)
+                : HTTPPage(body: "<title>Lulu</title>", finalURL: request.url, statusCode: 200)
+        })
+
+        let result = try await resolver.resolve(url: URL(string: "https://lplaygo.com/d/abc_123")!)
+
+        let headers = try XCTUnwrap(result.qualities.first?.headers)
+        XCTAssertNil(headers["Accept-Language"])
+        XCTAssertNil(headers["accept-language"])
+        XCTAssertEqual(headers["Referer"], "https://lplaygo.com/e/abc_123")
+        XCTAssertNotNil(headers["User-Agent"])
+    }
+
     func testOldResolvedQualityDefaultsToDirect() throws {
         let data = Data(#"{"label":"Video","url":"https://media.example/video.mp4","headers":{},"resolutionMethod":"legacy"}"#.utf8)
         XCTAssertEqual(try JSONDecoder().decode(ResolvedQuality.self, from: data).mediaKind, .direct)

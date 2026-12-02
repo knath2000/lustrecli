@@ -57,7 +57,15 @@ extension StaticProviderResolver {
               let master = URL(string: raw, relativeTo: embedPage.finalURL)?.absoluteURL,
               master.scheme?.lowercased() == "https",
               URLSafetyPolicy.isAllowed(master) else { throw ProviderResolverError.noMediaFound }
-        let mediaHeaders = providerHeaders(referer: embedPage.finalURL.absoluteString)
+        // The LuluStream CDN rejects requests that carry an `Accept-Language` header (verified:
+        // the variant playlist and segments return HTTP 403 for both ffmpeg and curl when it is
+        // present, and 200 when it is absent). Keep the media request to the browser UA + referer
+        // (+ accept) only, matching the app's native extractor.
+        let mediaHeaders = [
+            "User-Agent": NetworkConstants.chromeUserAgent,
+            "Referer": embedPage.finalURL.absoluteString,
+            "Accept": "*/*"
+        ]
         let qualities = try await hlsQualities(master: master, headers: mediaHeaders, method: "Lulu packed player + HLS")
         return ProviderResolution(
             sourcePageURL: embed, provider: .luluStream,
