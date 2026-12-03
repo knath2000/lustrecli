@@ -161,11 +161,16 @@ actor LoopbackTestServer {
     private static func serveClient(_ fd: Int32, sourcePath: URL, advertiseRanges: Bool) {
         defer { close(fd) }
         var buffer = [UInt8](repeating: 0, count: 4096)
-        let headerRead = read(fd, &buffer, 4096)
-        guard headerRead > 0 else { return }
-        let request = String(decoding: buffer[0..<Int(headerRead)], as: UTF8.self)
-        let rangeLine = request.split(separator: "\n").first(where: { $0.lowercased().hasPrefix("range:") })
-        let range = rangeLine.flatMap { LoopbackTestServer.parseRange(String($0)) }
+        var headerData = Data()
+        while headerData.count < 64 * 1024 {
+            let headerRead = read(fd, &buffer, 4096)
+            guard headerRead > 0 else { return }
+            headerData.append(contentsOf: buffer[0..<Int(headerRead)])
+            if headerData.range(of: Data("\r\n\r\n".utf8)) != nil { break }
+        }
+        let request = String(decoding: headerData, as: UTF8.self)
+        let rangeLine = request.components(separatedBy: .newlines).first { $0.lowercased().hasPrefix("range:") }
+        let range = rangeLine.flatMap { LoopbackTestServer.parseRange($0) }
         let data: Data
         do {
             data = try Data(contentsOf: sourcePath)

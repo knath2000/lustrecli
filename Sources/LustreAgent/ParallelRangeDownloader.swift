@@ -339,6 +339,7 @@ public enum ParallelRangeDownloader {
         do {
             let (bytes, response) = try await session.bytes(for: rangeRequest)
             guard let http = response as? HTTPURLResponse else { return .failed }
+            log("range probe response: status=\(http.statusCode) contentRange=\(http.value(forHTTPHeaderField: "Content-Range") ?? "none")")
             // Do not consume the body here. If the server ignored Range and
             // returned 200, iterating would buffer the entire media file; the
             // sequence is cancelled when it goes out of scope.
