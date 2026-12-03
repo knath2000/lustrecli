@@ -205,3 +205,13 @@ Real-account/manual checks that cannot be replaced by fixtures:
 - `ProviderCDNRegistry` records `rangeSupport`/`observedBytesPerSecond` per host through `observeRangeSupport`; `ParallelRangeDownloader` reports each probe via `onRangeProbe`, which `AgentService` forwards to the registry. A later discovery observation never clears a recorded range result.
 - `swift build` passes. New `AdaptiveConcurrencyControllerTests` (4) and `HostConnectionGovernorTests` (4) pass; `AgentConfigurationTests` gained a legacy-config regression guard and clamp coverage; `ProviderCDNRegistryTests` gained range-support recording/persistence coverage.
 - Extending chunking to another resolver is an assisted-resolution change, not a download-engine change: resolve the media URL, hand the Agent `{ mediaURL, headers, mediaKind }`, and keep yt-dlp as the fallback for fragmented/DASH. Enable per provider behind the allow-list.
+
+## Download-speed follow-ups: Lulu probe-up, forced ranges, progressive handoff (2026-12-03)
+
+- LuluStream HLS starts at one URLSession worker and probes a second after three successful segments. `AdaptiveConcurrencyController` raises the limit once and never above `hls.luluMaxWorkers`; any 429/403 permanently drops to one worker and cancels the probe.
+- `ParallelRangeDownloader` probes `bytes=0-1023` even when `Accept-Ranges` is absent, logs `range probe: host=… header=… result=…` plus the raw status/`Content-Range`, and still abandons a `200` response without buffering the body. Chunks grow to 16 MB above 2 GiB and 32 MB above 8 GiB.
+- New config keys: `hls.luluProbeUpEnabled`, `hls.luluMaxWorkers`, `hls.segmentWorkers`, `hls.vidaraURLSessionEnabled`, `hls.pmvhavenURLSessionEnabled`, `download.ytDlpFragments`. `download.maxConnectionsPerHost` now defaults to 16. All are available through `lustre config`.
+- Generic yt-dlp uses configured fragment concurrency and `--continue`. `lustre bench --ranges N` exercises the real range scheduler.
+- Vidara and PMVHaven can opt into the URLSession HLS path, but both flags default off pending live A/B; ffmpeg remains the fallback.
+- The app-side progressive handoff is implemented in `pmvhavendownloader`: a deferred yt-dlp quality that resolves to one progressive HTTPS file is handed to the Agent as an assisted `.direct` resolution. `+` selectors, manifests, and non-PornHub sources for the PornHub provider are rejected.
+- Targeted verification passed 70 tests plus debug/release builds. The full suite still hangs in the pre-existing PornHub helper-process test; it is unrelated to these changes.
