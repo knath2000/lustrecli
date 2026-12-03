@@ -43,6 +43,43 @@ final class ParallelRangeEndToEndTests: XCTestCase {
         }
     }
 
+    func testParallelRangeDownloadReassemblesFileWithoutAcceptRangesHeader() async throws {
+        setenv("LUSTRE_TEST_SKIP_SAFETY", "1", 1)
+        defer { unsetenv("LUSTRE_TEST_SKIP_SAFETY") }
+        try await TestServer.withServer { port, baseURL in
+            try FileManager.default.createDirectory(at: LoopbackTestServer.tmpDirectory, withIntermediateDirectories: true)
+            let data = Data((0..<4 * 1024 * 1024).map { UInt8($0 & 0xFF) })
+            try data.write(to: LoopbackTestServer.tmpDirectory.appending(path: "source.bin"))
+            let server = LoopbackTestServer(
+                port: port,
+                sourcePath: LoopbackTestServer.tmpDirectory.appending(path: "source.bin"),
+                advertiseRanges: false
+            )
+            try await server.start()
+            defer { Task { await server.stop() } }
+            let jobID = UUID()
+            let downloadDirectory = LoopbackTestServer.tmpDirectory.appending(path: "out-\(UUID().uuidString)", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: downloadDirectory, withIntermediateDirectories: true)
+            let destination = downloadDirectory.appending(path: "video.mp4")
+            let request = ParallelRangeRequest(
+                jobID: jobID,
+                sourcePageURL: URL(string: "https://example.com/source")!,
+                title: "Example",
+                mediaURL: baseURL,
+                headers: [:],
+                destinationDirectory: downloadDirectory,
+                destinationFilename: destination,
+                maxStreams: 4,
+                chunkSize: 1_024 * 1_024,
+                resumeState: nil,
+                onProgress: { _ in },
+                onWorkerEvent: { _ in }
+            )
+            let result = try await ParallelRangeDownloader.download(request)
+            XCTAssertEqual(try Data(contentsOf: result.destination), data)
+        }
+    }
+
     func testRemoveJobInvokesPartialCleanup() async throws {
         let databaseURL = FileManager.default.temporaryDirectory.appending(path: "agent-service-resume-\(UUID().uuidString).sqlite3")
         defer { try? FileManager.default.removeItem(at: databaseURL) }
@@ -73,10 +110,12 @@ actor LoopbackTestServer {
 
     private let port: UInt16
     private let sourcePath: URL
+    private let advertiseRanges: Bool
     private var listener: FileHandle?
-    init(port: UInt16, sourcePath: URL) {
+    init(port: UInt16, sourcePath: URL, advertiseRanges: Bool = true) {
         self.port = port
         self.sourcePath = sourcePath
+        self.advertiseRanges = advertiseRanges
     }
 
     func start() throws {
@@ -114,11 +153,12 @@ actor LoopbackTestServer {
             let clientFD = accept(handle.fileDescriptor, nil, nil)
             if clientFD < 0 { return }
             let sourcePath = self.sourcePath
-            Task.detached { LoopbackTestServer.serveClient(clientFD, sourcePath: sourcePath) }
+            let advertiseRanges = self.advertiseRanges
+            Task.detached { LoopbackTestServer.serveClient(clientFD, sourcePath: sourcePath, advertiseRanges: advertiseRanges) }
         }
     }
 
-    private static func serveClient(_ fd: Int32, sourcePath: URL) {
+    private static func serveClient(_ fd: Int32, sourcePath: URL, advertiseRanges: Bool) {
         defer { close(fd) }
         var buffer = [UInt8](repeating: 0, count: 4096)
         let headerRead = read(fd, &buffer, 4096)
@@ -137,7 +177,8 @@ actor LoopbackTestServer {
         let end = range?.upperBound ?? (total - 1)
         let status = range == nil ? "200 OK" : "206 Partial Content"
         let body = data.subdata(in: start..<min(end + 1, total))
-        let headers = "HTTP/1.1 \(status)\r\nContent-Type: application/octet-stream\r\nContent-Length: \(body.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+        let contentRange = range == nil ? "" : "Content-Range: bytes \(start)-\(min(end, total - 1))/\(total)\r\n"
+        let headers = "HTTP/1.1 \(status)\r\nContent-Type: application/octet-stream\r\nContent-Length: \(body.count)\r\n\(contentRange)\(advertiseRanges ? "Accept-Ranges: bytes\r\n" : "")Connection: close\r\n\r\n"
         var response = Data(headers.utf8)
         response.append(body)
         response.withUnsafeBytes { raw in
@@ -152,7 +193,7 @@ actor LoopbackTestServer {
     }
 
     private static func parseRange(_ header: String) -> ClosedRange<Int>? {
-        let value = header.split(separator: ":", maxSplits: 1).last.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        let value = header.split(separator: ":", maxSplits: 1).last.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
         let body = value.hasPrefix("bytes=") ? String(value.dropFirst("bytes=".count)) : value
         let parts = body.split(separator: "-", maxSplits: 1)
         guard parts.count == 2, let start = Int(parts[0]) else { return nil }

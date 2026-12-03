@@ -168,6 +168,18 @@ struct LustreCLI {
                 print(current.downloadMaxConnectionsPerHost)
             case "hls.adaptiveConcurrencyEnabled":
                 print(current.hlsAdaptiveConcurrencyEnabled ? "true" : "false")
+            case "hls.luluProbeUpEnabled":
+                print(current.hlsLuluProbeUpEnabled ? "true" : "false")
+            case "hls.luluMaxWorkers":
+                print(current.hlsLuluMaxWorkers)
+            case "hls.segmentWorkers":
+                print(current.hlsSegmentWorkers)
+            case "hls.vidaraURLSessionEnabled":
+                print(current.hlsVidaraURLSessionEnabled ? "true" : "false")
+            case "hls.pmvhavenURLSessionEnabled":
+                print(current.hlsPmvhavenURLSessionEnabled ? "true" : "false")
+            case "download.ytDlpFragments":
+                print(current.downloadYtDlpFragments)
             default:
                 throw CLIError.usage
             }
@@ -193,6 +205,24 @@ struct LustreCLI {
             case "hls.adaptiveConcurrencyEnabled":
                 guard let value = parseBool(arguments[2]) else { throw CLIError.usage }
                 updated.hlsAdaptiveConcurrencyEnabled = value
+            case "hls.luluProbeUpEnabled":
+                guard let value = parseBool(arguments[2]) else { throw CLIError.usage }
+                updated.hlsLuluProbeUpEnabled = value
+            case "hls.luluMaxWorkers":
+                guard let value = Int(arguments[2]), (1...4).contains(value) else { throw CLIError.usage }
+                updated.hlsLuluMaxWorkers = value
+            case "hls.segmentWorkers":
+                guard let value = Int(arguments[2]), (0...8).contains(value) else { throw CLIError.usage }
+                updated.hlsSegmentWorkers = value
+            case "hls.vidaraURLSessionEnabled":
+                guard let value = parseBool(arguments[2]) else { throw CLIError.usage }
+                updated.hlsVidaraURLSessionEnabled = value
+            case "hls.pmvhavenURLSessionEnabled":
+                guard let value = parseBool(arguments[2]) else { throw CLIError.usage }
+                updated.hlsPmvhavenURLSessionEnabled = value
+            case "download.ytDlpFragments":
+                guard let value = Int(arguments[2]), (1...16).contains(value) else { throw CLIError.usage }
+                updated.downloadYtDlpFragments = value
             default:
                 throw CLIError.usage
             }
@@ -203,7 +233,13 @@ struct LustreCLI {
                 downloadResumeTTLHours: updated.downloadResumeTTLHours,
                 downloadBenchEnabled: updated.downloadBenchEnabled,
                 downloadMaxConnectionsPerHost: updated.downloadMaxConnectionsPerHost,
-                hlsAdaptiveConcurrencyEnabled: updated.hlsAdaptiveConcurrencyEnabled
+                hlsAdaptiveConcurrencyEnabled: updated.hlsAdaptiveConcurrencyEnabled,
+                hlsLuluProbeUpEnabled: updated.hlsLuluProbeUpEnabled,
+                hlsLuluMaxWorkers: updated.hlsLuluMaxWorkers,
+                hlsSegmentWorkers: updated.hlsSegmentWorkers,
+                hlsVidaraURLSessionEnabled: updated.hlsVidaraURLSessionEnabled,
+                hlsPmvhavenURLSessionEnabled: updated.hlsPmvhavenURLSessionEnabled,
+                downloadYtDlpFragments: updated.downloadYtDlpFragments
             )
             try AgentPaths.prepare()
             try updated.write(to: AgentConfiguration.fileURL)
@@ -227,11 +263,12 @@ struct LustreCLI {
         guard arguments.count >= 1, let url = URL(string: arguments[0]) else { throw CLIError.usage }
         let concurrency = arguments.dropFirst().first.flatMap { Int($0) } ?? 1
         let trials = arguments.dropFirst(2).first.flatMap { Int($0) } ?? 3
+        let ranges = option("--ranges", in: arguments).flatMap(Int.init) ?? 0
         guard URLSafetyPolicy.isAllowed(url) else {
             fputs("lustre bench: refusing unsafe URL\n", stderr)
             throw CLIError.usage
         }
-        let report = try await DownloadBenchmark.run(url: url, concurrency: concurrency, trials: trials)
+        let report = try await DownloadBenchmark.run(url: url, concurrency: concurrency, trials: trials, ranges: ranges)
         try printJSON(report)
     }
 
@@ -284,8 +321,8 @@ private enum CLIError: Error, LocalizedError {
         Usage:
           lustre token
           lustre status [--job <job-id>]
-          lustre config [get|set|reset] [download.parallelRangeEnabled|download.maxStreamsPerJob|download.resumeTTLHours|download.benchEnabled|download.maxConnectionsPerHost|hls.adaptiveConcurrencyEnabled] [value]
-          lustre bench <url> [concurrency=1] [trials=3]
+          lustre config [get|set|reset] [download.parallelRangeEnabled|download.maxStreamsPerJob|download.resumeTTLHours|download.benchEnabled|download.maxConnectionsPerHost|download.ytDlpFragments|hls.adaptiveConcurrencyEnabled|hls.luluProbeUpEnabled|hls.luluMaxWorkers|hls.segmentWorkers|hls.vidaraURLSessionEnabled|hls.pmvhavenURLSessionEnabled] [value]
+          lustre bench <url> [concurrency=1] [trials=3] [--ranges N]
           lustre auth status|login|logout
           lustre cloud pair <code> --name <name>
           lustre cloud reset-identity

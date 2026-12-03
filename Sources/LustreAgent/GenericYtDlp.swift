@@ -124,7 +124,12 @@ public enum GenericYtDlp {
         await onProgress(DownloadProgress(bytesWritten: 0, phase: .materializing))
         let result = try await PornHubYtDlp.run(
             executable: executable,
-            arguments: try PornHubYtDlp.genericMaterializationArguments(source: source, formatSelector: formatSelector, directory: working, concurrentFragments: 4),
+            arguments: try PornHubYtDlp.genericMaterializationArguments(
+                source: source,
+                formatSelector: formatSelector,
+                directory: working,
+                concurrentFragments: AgentConfiguration.load().downloadYtDlpFragments
+            ),
             timeout: timeout,
             stdoutCap: 256 * 1024,
             stderrCap: 512 * 1024,

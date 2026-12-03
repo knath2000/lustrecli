@@ -9,8 +9,23 @@ final class AgentConfigurationTests: XCTestCase {
         XCTAssertEqual(configuration.downloadMaxStreamsPerJob, 8)
         XCTAssertEqual(configuration.downloadResumeTTLHours, 72)
         XCTAssertFalse(configuration.downloadBenchEnabled)
-        XCTAssertEqual(configuration.downloadMaxConnectionsPerHost, 0)
+        XCTAssertEqual(configuration.downloadMaxConnectionsPerHost, 16)
         XCTAssertTrue(configuration.hlsAdaptiveConcurrencyEnabled)
+        XCTAssertTrue(configuration.hlsLuluProbeUpEnabled)
+        XCTAssertEqual(configuration.hlsLuluMaxWorkers, 2)
+        XCTAssertEqual(configuration.hlsSegmentWorkers, 0)
+        XCTAssertFalse(configuration.hlsVidaraURLSessionEnabled)
+        XCTAssertFalse(configuration.hlsPmvhavenURLSessionEnabled)
+        XCTAssertEqual(configuration.downloadYtDlpFragments, 8)
+    }
+
+    func testNewKeysAreClamped() {
+        XCTAssertEqual(AgentConfiguration(hlsLuluMaxWorkers: 0).hlsLuluMaxWorkers, 1)
+        XCTAssertEqual(AgentConfiguration(hlsLuluMaxWorkers: 99).hlsLuluMaxWorkers, 4)
+        XCTAssertEqual(AgentConfiguration(hlsSegmentWorkers: -1).hlsSegmentWorkers, 0)
+        XCTAssertEqual(AgentConfiguration(hlsSegmentWorkers: 99).hlsSegmentWorkers, 8)
+        XCTAssertEqual(AgentConfiguration(downloadYtDlpFragments: 0).downloadYtDlpFragments, 1)
+        XCTAssertEqual(AgentConfiguration(downloadYtDlpFragments: 99).downloadYtDlpFragments, 16)
     }
 
     func testMaxConnectionsPerHostClamped() {
@@ -32,8 +47,14 @@ final class AgentConfigurationTests: XCTestCase {
         let decoded = try JSONDecoder().decode(AgentConfiguration.self, from: legacy)
         XCTAssertTrue(decoded.downloadParallelRangeEnabled)
         XCTAssertEqual(decoded.downloadMaxStreamsPerJob, 4)
-        XCTAssertEqual(decoded.downloadMaxConnectionsPerHost, 0)
+        XCTAssertEqual(decoded.downloadMaxConnectionsPerHost, 16)
         XCTAssertTrue(decoded.hlsAdaptiveConcurrencyEnabled)
+        XCTAssertTrue(decoded.hlsLuluProbeUpEnabled)
+        XCTAssertEqual(decoded.hlsLuluMaxWorkers, 2)
+        XCTAssertEqual(decoded.hlsSegmentWorkers, 0)
+        XCTAssertFalse(decoded.hlsVidaraURLSessionEnabled)
+        XCTAssertFalse(decoded.hlsPmvhavenURLSessionEnabled)
+        XCTAssertEqual(decoded.downloadYtDlpFragments, 8)
     }
 
     func testMaxStreamsClampedToEight() {

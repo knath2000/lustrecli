@@ -21,9 +21,13 @@ enum URLSessionHLSMaterializer {
 
     private static func log(_ message: String) { fputs("URLSessionHLS: \(message)\n", stderr) }
 
-    /// LuluStream's `*.tnmr.org` CDN returns 429 for concurrent segment fetches, so it
-    /// stays sequential. StreamCash tolerates a small fan-out and benefits from it.
-    private static func concurrency(for resolution: ProviderResolution) -> Int {
+    /// LuluStream's `*.tnmr.org` CDN returns 429 for concurrent segment fetches, so it starts
+    /// sequential. StreamCash tolerates a small fan-out and benefits from it. The global
+    /// `hls.segmentWorkers` override replaces the provider default when non-zero.
+    private static func baseConcurrency(for resolution: ProviderResolution, configuration: AgentConfiguration) -> Int {
+        if configuration.hlsSegmentWorkers > 0 {
+            return configuration.hlsSegmentWorkers
+        }
         switch resolution.provider {
         case .streamCash:
             return 3
@@ -34,6 +38,15 @@ enum URLSessionHLSMaterializer {
         default:
             return 2
         }
+    }
+
+    /// LuluStream can opt into a single upward probe (1 -> `hls.luluMaxWorkers`). Every other
+    /// provider uses its base as the maximum and relies on the down-only adaptive controller.
+    private static func maxConcurrency(for resolution: ProviderResolution, base: Int, configuration: AgentConfiguration) -> Int {
+        guard resolution.provider == .luluStream, configuration.hlsLuluProbeUpEnabled else {
+            return base
+        }
+        return max(base, configuration.hlsLuluMaxWorkers)
     }
 
     static func materialize(
@@ -60,8 +73,11 @@ enum URLSessionHLSMaterializer {
         // (2) Parse segments + keys.
         let parsed = try parsePlaylist(variantText, base: variantURL)
         guard !parsed.segments.isEmpty else { throw HLSMaterializationError.failed }
-        let baseConcurrency = concurrency(for: resolution)
-        log("segments=\(parsed.segments.count) keys=\(parsed.keyURLs.count) encrypted=\(parsed.isEncrypted) workers=\(baseConcurrency)")
+        let configuration = AgentConfiguration.load()
+        let baseWorkers = baseConcurrency(for: resolution, configuration: configuration)
+        let maxWorkers = maxConcurrency(for: resolution, base: baseWorkers, configuration: configuration)
+        let probeUp = maxWorkers > baseWorkers
+        log("segments=\(parsed.segments.count) keys=\(parsed.keyURLs.count) encrypted=\(parsed.isEncrypted) workers=\(baseWorkers)\(probeUp ? " probeUpTo=\(maxWorkers)" : "")")
 
         // (3) Download keys.
         var keys: [Data] = []
@@ -75,21 +91,36 @@ enum URLSessionHLSMaterializer {
         // (4) Download and decrypt segments with bounded concurrency. Workers start at the
         // provider's base fan-out but the adaptive controller drops to a single worker the first
         // time the CDN rate-limits us (429/403), so an over-eager fan-out self-heals instead of
-        // failing the download. LuluStream already starts at 1. The shared host governor keeps
-        // the aggregate socket count across jobs within `downloadMaxConnectionsPerHost`.
+        // failing the download. LuluStream starts at 1 and may probe a second worker once; a
+        // 429/403 permanently cancels that probe. The shared host governor keeps the aggregate
+        // socket count across jobs within `downloadMaxConnectionsPerHost`.
         let totalSegments = parsed.segments.count
         let started = Date()
         let queue = SegmentQueue(count: totalSegments)
         let progress = SegmentProgressBox(startedAt: started)
-        let adaptiveEnabled = AgentConfiguration.load().hlsAdaptiveConcurrencyEnabled
-        await HostConnectionGovernor.shared.setLimit(AgentConfiguration.load().downloadMaxConnectionsPerHost)
-        let controller = AdaptiveConcurrencyController(initialLimit: baseConcurrency)
+        let adaptiveEnabled = configuration.hlsAdaptiveConcurrencyEnabled
+        await HostConnectionGovernor.shared.setLimit(configuration.downloadMaxConnectionsPerHost)
+        let controller = AdaptiveConcurrencyController(
+            initialLimit: baseWorkers,
+            maxLimit: maxWorkers,
+            probeUpAfterSegments: probeUp ? 3 : nil
+        )
+        let spawnWorkers = adaptiveEnabled ? maxWorkers : baseWorkers
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for _ in 0..<min(baseConcurrency, totalSegments) {
+            for _ in 0..<min(spawnWorkers, totalSegments) {
                 group.addTask {
                     while true {
                         if adaptiveEnabled {
-                            guard await controller.acquire() else { break }
+                            guard await controller.acquire() else {
+                                // While an upward probe is still pending, keep this surplus
+                                // worker parked instead of retiring so it can take the extra
+                                // slot when the controller raises the limit.
+                                if await controller.isProbingUp, queue.hasRemaining {
+                                    try? await Task.sleep(nanoseconds: 50_000_000)
+                                    continue
+                                }
+                                break
+                            }
                         }
                         guard let index = queue.next() else {
                             if adaptiveEnabled { await controller.release() }
@@ -125,6 +156,10 @@ enum URLSessionHLSMaterializer {
                                 bytesPerSecond: rate,
                                 etaSeconds: eta
                             ))
+                            if adaptiveEnabled, await controller.recordSuccess() {
+                                let limit = await controller.currentLimit
+                                log("probe up to \(limit) HLS workers after \(snapshot.completed) successful segment\(snapshot.completed == 1 ? "" : "s")")
+                            }
                             if index % 25 == 0 { log("segment \(index + 1)/\(totalSegments) (\(bytes) bytes)") }
                         } catch {
                             if adaptiveEnabled { await controller.release() }
@@ -456,6 +491,12 @@ private final class SegmentQueue: @unchecked Sendable {
         let value = nextIndex
         nextIndex += 1
         return value
+    }
+
+    var hasRemaining: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return nextIndex < count
     }
 }
 

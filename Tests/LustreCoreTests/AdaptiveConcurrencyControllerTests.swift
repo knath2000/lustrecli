@@ -49,4 +49,57 @@ final class AdaptiveConcurrencyControllerTests: XCTestCase {
         let limit = await controller.currentLimit
         XCTAssertEqual(limit, 1)
     }
+
+    func testProbeRaisesOnceAfterConfiguredSuccesses() async {
+        let controller = AdaptiveConcurrencyController(
+            initialLimit: 1,
+            maxLimit: 2,
+            probeUpAfterSegments: 3
+        )
+        for _ in 0..<2 {
+            let raised = await controller.recordSuccess()
+            XCTAssertFalse(raised, "must wait for the configured success count")
+        }
+        let raised = await controller.recordSuccess()
+        let limit = await controller.currentLimit
+        let probed = await controller.didProbeUp
+        XCTAssertTrue(raised)
+        XCTAssertEqual(limit, 2)
+        XCTAssertTrue(probed)
+        let again = await controller.recordSuccess()
+        let finalLimit = await controller.currentLimit
+        XCTAssertFalse(again, "probe only raises once per job")
+        XCTAssertEqual(finalLimit, 2)
+    }
+
+    func testProbeNeverExceedsMaxLimit() async {
+        let controller = AdaptiveConcurrencyController(
+            initialLimit: 1,
+            maxLimit: 2,
+            probeUpAfterSegments: 1
+        )
+        _ = await controller.recordSuccess()
+        _ = await controller.recordSuccess()
+        _ = await controller.recordSuccess()
+        let limit = await controller.currentLimit
+        XCTAssertEqual(limit, 2)
+    }
+
+    func testRateLimitPermanentlyCancelsPendingProbe() async {
+        let controller = AdaptiveConcurrencyController(
+            initialLimit: 1,
+            maxLimit: 3,
+            probeUpAfterSegments: 2
+        )
+        let probingBefore = await controller.isProbingUp
+        _ = await controller.recordSuccess()
+        _ = await controller.recordRateLimit()
+        let probingAfter = await controller.isProbingUp
+        let raised = await controller.recordSuccess()
+        let limit = await controller.currentLimit
+        XCTAssertTrue(probingBefore)
+        XCTAssertFalse(probingAfter)
+        XCTAssertFalse(raised)
+        XCTAssertEqual(limit, 1)
+    }
 }

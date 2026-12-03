@@ -84,11 +84,22 @@ public struct ParallelRangeRequest: Sendable {
 }
 
 public enum ParallelRangeDownloader {
+    private enum RangeProbeResult: String {
+        case partialContent = "206"
+        case fullResponse = "200"
+        case failed = "error"
+        case skipped = "skipped"
+    }
+
     private struct Probe {
         let response: HTTPURLResponse
         let totalBytes: Int64?
         let etag: String?
         let lastModified: String?
+    }
+
+    private static func log(_ message: String) {
+        fputs("ParallelRange: \(message)\n", stderr)
     }
 
     fileprivate struct ChunkWork {
@@ -162,9 +173,14 @@ public enum ParallelRangeDownloader {
         let acceptsRangesHint = probe.response.value(forHTTPHeaderField: "Accept-Ranges")?
             .lowercased()
             .contains("bytes") == true
-        let accepted = acceptsRangesHint
-            ? try await advertiseRangeSupport(session: probeSession, request: request, totalBytes: total)
-            : false
+        let probeResult: RangeProbeResult
+        if total == nil {
+            probeResult = .skipped
+        } else {
+            probeResult = await advertiseRangeSupport(session: probeSession, request: request)
+        }
+        log("range probe: host=\(request.mediaURL.host ?? "?") header=\(acceptsRangesHint ? "bytes" : "none") result=\(probeResult.rawValue)")
+        let accepted = probeResult == .partialContent
         await request.onRangeProbe(accepted)
         guard accepted else {
             return try await singleStreamDownload(
@@ -189,7 +205,8 @@ public enum ParallelRangeDownloader {
         }
 
         let partialPath = partialFile(for: request)
-        let chunks = makeChunks(totalBytes: total, startingOffset: startingOffset, chunkSize: request.chunkSize)
+        let chunkSize = effectiveChunkSize(totalBytes: total, requested: request.chunkSize)
+        let chunks = makeChunks(totalBytes: total, startingOffset: startingOffset, chunkSize: chunkSize)
         guard !chunks.isEmpty else {
             return try await singleStreamDownload(
                 request: request,
@@ -204,7 +221,7 @@ public enum ParallelRangeDownloader {
         try preparePartialFile(at: partialPath, totalBytes: total)
         let workerCount = min(request.maxStreams, chunks.count)
         await request.onWorkerEvent(
-            "Range fan-out: \(chunks.count) chunks of \(formatBytes(request.chunkSize)) with \(workerCount) connection\(workerCount == 1 ? "" : "s")."
+            "Range fan-out: \(chunks.count) chunks of \(formatBytes(chunkSize)) with \(workerCount) connection\(workerCount == 1 ? "" : "s")."
         )
 
         let chunkQueue = ChunkQueue(chunks: chunks)
@@ -310,22 +327,29 @@ public enum ParallelRangeDownloader {
         return Probe(response: http, totalBytes: total, etag: etag, lastModified: lastModified)
     }
 
-    private static func advertiseRangeSupport(session: URLSession, request: ParallelRangeRequest, totalBytes: Int64?) async throws -> Bool {
+    /// Probes with a small `Range:` GET even when the HEAD response omitted `Accept-Ranges`,
+    /// because several CDNs honor ranges without advertising them. A `200` means the server
+    /// ignored the header; the body is never consumed so a full file is not buffered.
+    private static func advertiseRangeSupport(session: URLSession, request: ParallelRangeRequest) async -> RangeProbeResult {
         var rangeRequest = URLRequest(url: request.mediaURL)
         rangeRequest.httpMethod = "GET"
         rangeRequest.timeoutInterval = 30
         applyHeaders(request.headers, to: &rangeRequest)
-        rangeRequest.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        rangeRequest.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
         do {
             let (bytes, response) = try await session.bytes(for: rangeRequest)
-            guard let http = response as? HTTPURLResponse else { return false }
+            guard let http = response as? HTTPURLResponse else { return .failed }
             // Do not consume the body here. If the server ignored Range and
             // returned 200, iterating would buffer the entire media file; the
             // sequence is cancelled when it goes out of scope.
             _ = bytes
-            return http.statusCode == 206
+            switch http.statusCode {
+            case 206: return .partialContent
+            case 200: return .fullResponse
+            default: return .failed
+            }
         } catch {
-            return false
+            return .failed
         }
     }
 
@@ -404,8 +428,22 @@ public enum ParallelRangeDownloader {
         )
     }
 
-    private static func makeChunks(totalBytes: Int64, startingOffset: Int64, chunkSize: Int64) -> [ClosedRange<Int64>] {
-        guard totalBytes > startingOffset, chunkSize > 0 else { return [] }
+    /// Keeps the default chunk size for small/medium files, but uses larger chunks for very
+    /// large files so chunk bookkeeping and per-request overhead do not dominate. The slow-edge
+    /// recycle threshold still applies to each chunk.
+    private static func effectiveChunkSize(totalBytes: Int64, requested: Int64) -> Int64 {
+        let sixteenMB: Int64 = 16 * 1_024 * 1_024
+        let thirtyTwoMB: Int64 = 32 * 1_024 * 1_024
+        if totalBytes >= 8 * 1_024 * 1_024 * 1_024 {
+            return max(requested, thirtyTwoMB)
+        }
+        if totalBytes >= 2 * 1_024 * 1_024 * 1_024 {
+            return max(requested, sixteenMB)
+        }
+        return requested
+    }
+
+    private static func makeChunks(totalBytes: Int64, startingOffset: Int64, chunkSize: Int64) -> [ClosedRange<Int64>] {        guard totalBytes > startingOffset, chunkSize > 0 else { return [] }
         var output: [ClosedRange<Int64>] = []
         var cursor = max(0, startingOffset)
         while cursor < totalBytes {

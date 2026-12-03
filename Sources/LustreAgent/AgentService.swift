@@ -84,6 +84,7 @@ public actor AgentService {
     private let localDownloadConfigurationURL: URL?
     private let automaticallyStartsDownloads: Bool
     private let progressDownloader: ProgressDownloader
+    private let usesDefaultProgressDownloader: Bool
     private let remoteDownloader: RemoteProgressDownloader
     private let hlsMaterializer: HLSMaterializer
     private let pornHubResolver: PornHubResolver
@@ -148,12 +149,15 @@ public actor AgentService {
         self.automaticallyStartsDownloads = automaticallyStartsDownloads
         if let progressDownloader {
             self.progressDownloader = progressDownloader
+            self.usesDefaultProgressDownloader = false
         } else if let downloader {
             self.progressDownloader = { resolution, quality, directory, _ in
                 try await downloader(resolution, quality, directory)
             }
+            self.usesDefaultProgressDownloader = false
         } else {
             self.progressDownloader = AgentService.downloadToLocalDirectory
+            self.usesDefaultProgressDownloader = true
         }
         self.destinationProfiles = try destinationProfiles ?? RemoteDestinationProfileStore(fileURL: AgentPaths.remoteDestinations)
         self.googleDriveProfiles = try googleDriveProfiles ?? GoogleDriveDestinationStore(fileURL: AgentPaths.googleDriveDestinations)
@@ -161,6 +165,7 @@ public actor AgentService {
         self.destinationSecrets = destinationSecrets
         self.remoteDownloader = remoteDownloader ?? AgentService.uploadToWebDAV
         self.hlsMaterializer = hlsMaterializer ?? { resolution, quality, directory, onProgress in
+            let configuration = AgentConfiguration.load()
             // LuluStream's CDN rejects ffmpeg's TLS/HTTP fingerprint with 403 while URLSession is
             // accepted, so fetch those segments over URLSession and mux locally.
             if resolution.provider == .luluStream || resolution.provider == .streamCash || resolution.provider == .eporner {
@@ -168,6 +173,19 @@ public actor AgentService {
                 return try await URLSessionHLSMaterializer.materialize(
                     resolution: resolution, quality: quality, directory: directory, onProgress: onProgress
                 )
+            }
+            let preferURLSession =
+                (resolution.provider == .vidara && configuration.hlsVidaraURLSessionEnabled) ||
+                (resolution.provider == .pmvHaven && configuration.hlsPmvhavenURLSessionEnabled)
+            if preferURLSession {
+                fputs("HLS materializer: \(resolution.provider.rawValue) via URLSession (configured)\n", stderr)
+                do {
+                    return try await URLSessionHLSMaterializer.materialize(
+                        resolution: resolution, quality: quality, directory: directory, onProgress: onProgress
+                    )
+                } catch {
+                    fputs("HLS materializer: URLSession failed (\(error.localizedDescription)); falling back to ffmpeg\n", stderr)
+                }
             }
             do {
                 return try await FFmpegHLSMaterializer.materialize(
@@ -750,7 +768,9 @@ public actor AgentService {
                 }
             } else {
                 let downloadDirectory = try downloadDirectory(for: current.destination)
-                if AgentConfiguration.load().downloadParallelRangeEnabled, quality.mediaKind == .direct {
+                if usesDefaultProgressDownloader,
+                   AgentConfiguration.load().downloadParallelRangeEnabled,
+                   quality.mediaKind == .direct {
                     let probeURL = quality.url
                     let probeProvider = resolution.provider
                     let workerEvent: @Sendable (String) async -> Void = { [weak self] message in

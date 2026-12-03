@@ -97,7 +97,7 @@ public enum PornHubYtDlp {
         guard safePublicSource(source) else { throw PornHubYtDlpError.invalidSource }
         guard safeFormatSelector(formatSelector) else { throw PornHubYtDlpError.invalidFormat }
         var arguments = [
-            "--no-playlist", "--no-warnings", "--restrict-filenames",
+            "--no-playlist", "--no-warnings", "--continue", "--restrict-filenames",
             "--format", formatSelector, "--merge-output-format", "mp4",
             "--output", directory.appendingPathComponent("\(outputPrefix).%(ext)s").path,
             "--newline", "--progress",
