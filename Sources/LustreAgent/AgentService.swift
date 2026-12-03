@@ -109,6 +109,7 @@ public actor AgentService {
     private var maximumConcurrentDownloads: Int
     private var activeDownloadTasks: [UUID: ActiveDownload] = [:]
     private var lastProgressUpdates: [UUID: LastProgressUpdate] = [:]
+    private var assistedResolutionFallbackIDs: Set<UUID> = []
 
     public init(
         databaseURL: URL = AgentPaths.database,
@@ -162,7 +163,7 @@ public actor AgentService {
         self.hlsMaterializer = hlsMaterializer ?? { resolution, quality, directory, onProgress in
             // LuluStream's CDN rejects ffmpeg's TLS/HTTP fingerprint with 403 while URLSession is
             // accepted, so fetch those segments over URLSession and mux locally.
-            if resolution.provider == .luluStream || resolution.provider == .streamCash {
+            if resolution.provider == .luluStream || resolution.provider == .streamCash || resolution.provider == .eporner {
                 fputs("HLS materializer: \(resolution.provider.rawValue) via URLSession\n", stderr)
                 return try await URLSessionHLSMaterializer.materialize(
                     resolution: resolution, quality: quality, directory: directory, onProgress: onProgress
@@ -549,6 +550,7 @@ public actor AgentService {
         activeDownloadTasks[id]?.task.cancel()
         activeDownloadTasks[id] = nil
         lastProgressUpdates[id] = nil
+        assistedResolutionFallbackIDs.remove(id)
         ParallelRangeDownloader.removePartials(for: id)
         try await jobs.delete(id: id)
         await scheduleQueuedDownloads()
@@ -749,9 +751,19 @@ public actor AgentService {
             } else {
                 let downloadDirectory = try downloadDirectory(for: current.destination)
                 if AgentConfiguration.load().downloadParallelRangeEnabled, quality.mediaKind == .direct {
+                    let probeURL = quality.url
+                    let probeProvider = resolution.provider
                     let workerEvent: @Sendable (String) async -> Void = { [weak self] message in
                         guard let self else { return }
                         await self.recordWorkerEvent(message, for: id, taskID: taskID)
+                    }
+                    let rangeProbe: @Sendable (Bool) async -> Void = { [weak self] supportsRanges in
+                        guard let self else { return }
+                        await self.providerCDNRegistry.observeRangeSupport(
+                            url: probeURL,
+                            provider: probeProvider,
+                            supportsRanges: supportsRanges
+                        )
                     }
                     let (downloaded, resume) = try await AgentService.downloadWithResume(
                         jobID: id,
@@ -760,7 +772,8 @@ public actor AgentService {
                         directory: downloadDirectory,
                         resumeState: current.resumeState,
                         onProgress: reportProgress,
-                        onWorkerEvent: workerEvent
+                        onWorkerEvent: workerEvent,
+                        onRangeProbe: rangeProbe
                     )
                     if var storing = try await jobs.job(id: id), storing.status == .running {
                         storing.resumeState = resume
@@ -787,9 +800,11 @@ public actor AgentService {
             record(&completed, level: .info, message: "Completed: \(output.lastPathComponent)")
             completed.updatedAt = .now
             try await jobs.update(completed)
+            assistedResolutionFallbackIDs.remove(id)
         } catch is CancellationError {
             // Pause and cancel persist their state before cancelling the active task.
         } catch {
+            if await retryWithoutAssistedMedia(id: id, taskID: taskID) { return }
             do {
                 guard ownsDownload(id, taskID: taskID),
                       var failed = try await jobs.job(id: id), failed.status == .running else { return }
@@ -801,6 +816,38 @@ public actor AgentService {
                 // The job store is the source of truth; there is no secondary error channel here.
             }
         }
+    }
+
+    /// An app-provided assisted media URL can expire between extraction and transfer.
+    /// Give that job one fresh generic resolution instead of failing outright.
+    private func retryWithoutAssistedMedia(id: UUID, taskID: UUID?) async -> Bool {
+        guard !Task.isCancelled,
+              ownsDownload(id, taskID: taskID),
+              !assistedResolutionFallbackIDs.contains(id),
+              var job = try? await jobs.job(id: id),
+              job.status == .running,
+              job.assistedResolution != nil else { return false }
+
+        assistedResolutionFallbackIDs.insert(id)
+        job.assistedResolution = nil
+        job.status = .queued
+        job.message = "Assisted media expired or was rejected; re-resolving source page."
+        job.progress = nil
+        job.downloadedBytes = 0
+        job.totalBytes = nil
+        job.transferPhase = nil
+        job.phaseProgress = nil
+        job.phaseBytes = nil
+        job.phaseTotalBytes = nil
+        job.phaseTotalIsEstimated = false
+        job.phaseBytesPerSecond = nil
+        job.phaseETASeconds = nil
+        job.cloudStageID = nil
+        job.resumeState = nil
+        record(&job, level: .info, message: "Assisted media expired or was rejected; re-resolving source page.")
+        job.updatedAt = .now
+        try? await jobs.update(job)
+        return true
     }
 
     private func setCloudStageID(_ stageID: UUID?, for id: UUID, taskID: UUID?) async {
@@ -1094,7 +1141,8 @@ public actor AgentService {
         destination: URL,
         resumeState: DownloadResumeState?,
         onProgress: @escaping @Sendable (DownloadProgress) async -> Void,
-        onWorkerEvent: @escaping @Sendable (String) async -> Void
+        onWorkerEvent: @escaping @Sendable (String) async -> Void,
+        onRangeProbe: @escaping @Sendable (Bool) async -> Void = { _ in }
     ) async throws -> URL {
         guard URLSafetyPolicy.isAllowed(quality.url) else { throw DownloadError.invalidURL }
         try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -1113,7 +1161,8 @@ public actor AgentService {
                 chunkSize: 8 * 1_024 * 1_024,
                 resumeState: resumeState,
                 onProgress: onProgress,
-                onWorkerEvent: onWorkerEvent
+                onWorkerEvent: onWorkerEvent,
+                onRangeProbe: onRangeProbe
             )
             do {
                 let result = try await ParallelRangeDownloader.download(stubRequest)
@@ -1137,7 +1186,8 @@ public actor AgentService {
         directory: URL,
         resumeState: DownloadResumeState?,
         onProgress: @escaping @Sendable (DownloadProgress) async -> Void,
-        onWorkerEvent: @escaping @Sendable (String) async -> Void
+        onWorkerEvent: @escaping @Sendable (String) async -> Void,
+        onRangeProbe: @escaping @Sendable (Bool) async -> Void = { _ in }
     ) async throws -> (URL, DownloadResumeState) {
         let destination = uniqueDestination(in: directory, title: resolution.title, mediaURL: quality.url)
         let configuration = AgentConfiguration.load()
@@ -1154,7 +1204,8 @@ public actor AgentService {
                 chunkSize: 8 * 1_024 * 1_024,
                 resumeState: resumeState,
                 onProgress: onProgress,
-                onWorkerEvent: onWorkerEvent
+                onWorkerEvent: onWorkerEvent,
+                onRangeProbe: onRangeProbe
             )
             do {
                 let result = try await ParallelRangeDownloader.download(request)

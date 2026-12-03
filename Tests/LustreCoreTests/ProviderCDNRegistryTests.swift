@@ -99,6 +99,44 @@ final class ProviderCDNRegistryTests: XCTestCase {
         XCTAssertEqual(observations.first(where: { $0.host == "s1.bigcdn.cc" })?.failedProbeCount, 1)
         XCTAssertEqual(observations.first(where: { $0.host == "s2.bigcdn.cc" })?.successfulProbeCount, 1)
     }
+
+    func testRangeSupportIsRecordedPreservedAndPersisted() async {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "lustre-cdn-range-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let file = directory.appending(path: "observations.json")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let registry = ProviderCDNRegistry(fileURL: file)
+        let url = URL(string: "https://cdn.example/media.mp4")!
+
+        await registry.observe(url: url, provider: .eporner, probeSucceeded: true)
+        await registry.observeRangeSupport(url: url, provider: .eporner, supportsRanges: true)
+        var observation = await registry.all().first(where: { $0.host == "cdn.example" })
+        XCTAssertEqual(observation?.rangeSupport, true)
+
+        await registry.observe(url: url, provider: .eporner, probeSucceeded: false)
+        observation = await registry.all().first(where: { $0.host == "cdn.example" })
+        XCTAssertEqual(observation?.rangeSupport, true, "later discovery must not clear a recorded probe")
+        XCTAssertEqual(observation?.failedProbeCount, 1)
+
+        let reloaded = ProviderCDNRegistry(fileURL: file)
+        let reloadedObservation = await reloaded.all().first(where: { $0.host == "cdn.example" })
+        XCTAssertEqual(reloadedObservation?.rangeSupport, true)
+    }
+
+    func testRangeSupportCreatesObservationForUnseenHost() async {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "lustre-cdn-range-new-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let file = directory.appending(path: "observations.json")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let registry = ProviderCDNRegistry(fileURL: file)
+
+        await registry.observeRangeSupport(
+            url: URL(string: "https://fresh-cdn.example/stream.mp4")!,
+            provider: .mixDrop,
+            supportsRanges: false
+        )
+        let observation = await registry.all().first(where: { $0.host == "fresh-cdn.example" })
+        XCTAssertEqual(observation?.rangeSupport, false)
+        XCTAssertEqual(observation?.discoveryCount, 0)
+    }
 }
 
 private final class LockedDates: @unchecked Sendable {

@@ -1,6 +1,6 @@
 # Current implementation status
 
-Last updated: 2026-08-29
+Last updated: 2026-12-02
 
 This document records the accepted behavior in the current `main` working tree, including the pieces that are intentionally still incomplete. `ARCHITECTURE.md` remains the component-level design reference; `SESSION_LOG.md` records the delivery chronology.
 
@@ -130,6 +130,18 @@ Resolved follow-up (2026-11-26): the intermittently hanging `StreamingProcessRun
 - Native LustreStudio commit `e3b583f` consumes this contract; Agent commit `cfed14f` implements it.
 - The Agent Debug and release builds passed. Tests could not start in the selected local Swift toolchain because `XCTest` was unavailable.
 
+## Transfer throughput — 2026-12-02
+
+- Direct media downloads support a dynamic range-chunk scheduler behind `downloadParallelRangeEnabled`. Each worker owns one HTTP/1.1 connection, pulls the next 8 MB chunk, and writes at the chunk's offset. A worker whose chunk falls below `max(0.35 MB/s, 35% of the best observed chunk rate)` recycles its session for the next chunk. Files are sparsely preallocated with `truncate(atOffset:)`; progress is retry-safe per chunk.
+- The scheduler falls back to single-stream when HEAD fails, ranges are not advertised, total size is unknown, or a mid-download range request returns `200`. That avoids corrupting the partial file on If-Range mismatch.
+- Local Runtime 17 is configured with `downloadParallelRangeEnabled=true` and `downloadMaxStreamsPerJob=4`. Live MixDrop testing moved 77 MB in 8 s and 243 MB in 20 s (~10–14 MB/s), versus the previous ~0.49–0.51 MB/s plateau.
+- `URLSessionHLSMaterializer` now uses a bounded segment queue: StreamCash three workers, LuluStream one worker because `.tnmr.org` returns 429 for concurrent segments, other URLSession HLS two workers. Segments are decrypted inline before writing rather than in a second full pass. A live StreamCash job logged `workers=3`, reported ~4.3 MB/s, and materialized 79.5 MB; the old path measured ~1.2–1.6 MB/s.
+- `FFmpegHLSMaterializer` passes `-http_multiple 1 -http_persistent 1` for the ffmpeg HLS path used by Vidara/PMVHaven. Live Vidara/PMVHaven validation is still pending.
+- Eporner is deployed on Runtime 17: the app hands over its yt-dlp-resolved `.mp4`/`.m3u8` URL, the Agent treats it as `ProviderKind.eporner`, direct media uses the range scheduler, HLS uses the three-worker URLSession path, and one assisted-media failure triggers a fresh generic yt-dlp resolution before the job is failed. Generic yt-dlp materialization also uses `--concurrent-fragments 4` for fragmented formats.
+- yt-dlp/PornHub is unchanged.
+- Remaining work: adaptive LuluStream segment concurrency (1 → 2 with 429 backoff), an explicit per-host aggregate connection budget, a real parallel-range `lustre bench` mode, and committing/pinning the Agent source for a packaged app build.
+- Full record: `docs/SESSION_2026_12_02_TRANSFER_THROUGHPUT.md`.
+
 ## Verification commands
 
 Latest recorded verification:
@@ -183,3 +195,13 @@ Real-account/manual checks that cannot be replaced by fixtures:
 - The full run executed 229 tests with relevant coverage passing; one unrelated browser-extension-required Feed test failed.
 - LustreStudio commit `604abf1` pins this Agent in verified installer `LustreStudio-2.2.7-build10-unsigned.dmg`, SHA-256 `5c43314f4fdb0ea07e66f903d302f053c0c738b10216a9d8cddc8ea406855870`.
 - Later Runtime 11 activation is a separate deployment-state milestone; verify the running Agent independently of source and installer contents.
+
+## Chunked downloads: adaptive HLS, per-host governor, range observations (2026-12-02)
+
+- The parallel range scheduler is provider-agnostic: any `mediaKind == .direct` quality uses it when `downloadParallelRangeEnabled` is on, including app-assisted resolutions such as Eporner. The downloader probes `HEAD`/`Accept-Ranges`, requires a real `206`, and falls back to single-stream otherwise.
+- `AgentConfiguration` gained `downloadMaxConnectionsPerHost` (`0` = unlimited, clamped `0...64`) and `hlsAdaptiveConcurrencyEnabled` (default `true`). Decoding is field-by-field via `decodeIfPresent`, so an existing `agent_config.json` predating the new keys keeps its `downloadParallelRangeEnabled` value instead of resetting to defaults.
+- `AdaptiveConcurrencyController` bounds URLSession HLS segment workers and permanently drops to one worker on the first `429`/`403`; surplus workers retire and one keeps draining. `403` is retryable only for segment fetches.
+- `HostConnectionGovernor` enforces the per-host connection cap across concurrent jobs. The range downloader holds a slot per chunk; HLS holds a slot only around the segment network fetch.
+- `ProviderCDNRegistry` records `rangeSupport`/`observedBytesPerSecond` per host through `observeRangeSupport`; `ParallelRangeDownloader` reports each probe via `onRangeProbe`, which `AgentService` forwards to the registry. A later discovery observation never clears a recorded range result.
+- `swift build` passes. New `AdaptiveConcurrencyControllerTests` (4) and `HostConnectionGovernorTests` (4) pass; `AgentConfigurationTests` gained a legacy-config regression guard and clamp coverage; `ProviderCDNRegistryTests` gained range-support recording/persistence coverage.
+- Extending chunking to another resolver is an assisted-resolution change, not a download-engine change: resolve the media URL, hand the Agent `{ mediaURL, headers, mediaKind }`, and keep yt-dlp as the fallback for fragmented/DASH. Enable per provider behind the allow-list.

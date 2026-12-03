@@ -93,7 +93,7 @@ public enum PornHubYtDlp {
         return try genericMaterializationArguments(source: source, formatSelector: formatSelector, directory: directory, cookieFile: cookieFile, outputPrefix: "lustre-pornhub")
     }
 
-    static func genericMaterializationArguments(source: URL, formatSelector: String, directory: URL, cookieFile: URL? = nil, outputPrefix: String = "lustre-video") throws -> [String] {
+    static func genericMaterializationArguments(source: URL, formatSelector: String, directory: URL, cookieFile: URL? = nil, outputPrefix: String = "lustre-video", concurrentFragments: Int? = nil) throws -> [String] {
         guard safePublicSource(source) else { throw PornHubYtDlpError.invalidSource }
         guard safeFormatSelector(formatSelector) else { throw PornHubYtDlpError.invalidFormat }
         var arguments = [
@@ -103,6 +103,9 @@ public enum PornHubYtDlp {
             "--newline", "--progress",
             "--progress-template", "download:LUSTRE_PROGRESS:v1\t%(progress.status)s\t%(progress.downloaded_bytes|NA)s\t%(progress.total_bytes|NA)s\t%(progress.total_bytes_estimate|NA)s\t%(progress.speed|NA)s\t%(progress.eta|NA)s\t%(progress.fragment_index|NA)s\t%(progress.fragment_count|NA)s\tmedia"
         ]
+        if let concurrentFragments, concurrentFragments > 1 {
+            arguments.insert(contentsOf: ["--concurrent-fragments", "\(min(concurrentFragments, 16))"], at: 2)
+        }
         if let cookieFile { arguments.append(contentsOf: ["--cookies", cookieFile.path]) }
         arguments.append(source.absoluteString)
         return arguments

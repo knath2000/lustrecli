@@ -164,6 +164,10 @@ struct LustreCLI {
                 print(current.downloadResumeTTLHours)
             case "download.benchEnabled":
                 print(current.downloadBenchEnabled ? "true" : "false")
+            case "download.maxConnectionsPerHost":
+                print(current.downloadMaxConnectionsPerHost)
+            case "hls.adaptiveConcurrencyEnabled":
+                print(current.hlsAdaptiveConcurrencyEnabled ? "true" : "false")
             default:
                 throw CLIError.usage
             }
@@ -183,9 +187,24 @@ struct LustreCLI {
             case "download.benchEnabled":
                 guard let value = parseBool(arguments[2]) else { throw CLIError.usage }
                 updated.downloadBenchEnabled = value
+            case "download.maxConnectionsPerHost":
+                guard let value = Int(arguments[2]), (0...64).contains(value) else { throw CLIError.usage }
+                updated.downloadMaxConnectionsPerHost = value
+            case "hls.adaptiveConcurrencyEnabled":
+                guard let value = parseBool(arguments[2]) else { throw CLIError.usage }
+                updated.hlsAdaptiveConcurrencyEnabled = value
             default:
                 throw CLIError.usage
             }
+            // Re-run the initializer so clamps apply to values mutated directly.
+            updated = AgentConfiguration(
+                downloadParallelRangeEnabled: updated.downloadParallelRangeEnabled,
+                downloadMaxStreamsPerJob: updated.downloadMaxStreamsPerJob,
+                downloadResumeTTLHours: updated.downloadResumeTTLHours,
+                downloadBenchEnabled: updated.downloadBenchEnabled,
+                downloadMaxConnectionsPerHost: updated.downloadMaxConnectionsPerHost,
+                hlsAdaptiveConcurrencyEnabled: updated.hlsAdaptiveConcurrencyEnabled
+            )
             try AgentPaths.prepare()
             try updated.write(to: AgentConfiguration.fileURL)
             try printJSON(updated)
@@ -265,7 +284,7 @@ private enum CLIError: Error, LocalizedError {
         Usage:
           lustre token
           lustre status [--job <job-id>]
-          lustre config [get|set|reset] [download.parallelRangeEnabled|download.maxStreamsPerJob|download.resumeTTLHours|download.benchEnabled] [value]
+          lustre config [get|set|reset] [download.parallelRangeEnabled|download.maxStreamsPerJob|download.resumeTTLHours|download.benchEnabled|download.maxConnectionsPerHost|hls.adaptiveConcurrencyEnabled] [value]
           lustre bench <url> [concurrency=1] [trials=3]
           lustre auth status|login|logout
           lustre cloud pair <code> --name <name>

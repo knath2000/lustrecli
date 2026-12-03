@@ -9,6 +9,11 @@ public struct ProviderCDNObservation: Codable, Equatable, Sendable {
     public var discoveryCount: Int
     public var successfulProbeCount: Int
     public var failedProbeCount: Int
+    /// Whether the last byte-range probe on this host returned `206 Partial Content`.
+    /// `nil` means unknown (no probe recorded yet).
+    public var rangeSupport: Bool?
+    /// Most recent measured per-connection throughput in bytes per second, when available.
+    public var observedBytesPerSecond: Double?
 
     public init(
         provider: ProviderKind,
@@ -17,7 +22,9 @@ public struct ProviderCDNObservation: Codable, Equatable, Sendable {
         lastSeenAt: Date,
         discoveryCount: Int,
         successfulProbeCount: Int,
-        failedProbeCount: Int
+        failedProbeCount: Int,
+        rangeSupport: Bool? = nil,
+        observedBytesPerSecond: Double? = nil
     ) {
         self.provider = provider
         self.host = host
@@ -26,6 +33,8 @@ public struct ProviderCDNObservation: Codable, Equatable, Sendable {
         self.discoveryCount = discoveryCount
         self.successfulProbeCount = successfulProbeCount
         self.failedProbeCount = failedProbeCount
+        self.rangeSupport = rangeSupport
+        self.observedBytesPerSecond = observedBytesPerSecond
     }
 }
 
@@ -84,8 +93,46 @@ public actor ProviderCDNRegistry {
         persist()
     }
 
+    /// Records whether a host honors `Range:` requests. Creates the observation row if the host
+    /// has not been seen through the normal discovery path yet.
+    public func observeRangeSupport(url: URL, provider: ProviderKind, supportsRanges: Bool) {
+        guard let rawHost = Self.normalizedHost(url) else { return }
+        let timestamp = now()
+        if let index = observations.firstIndex(where: { $0.provider == provider && $0.host == rawHost }) {
+            observations[index].rangeSupport = supportsRanges
+            observations[index].lastSeenAt = timestamp
+        } else {
+            observations.append(ProviderCDNObservation(
+                provider: provider,
+                host: rawHost,
+                firstSeenAt: timestamp,
+                lastSeenAt: timestamp,
+                discoveryCount: 0,
+                successfulProbeCount: 0,
+                failedProbeCount: 0,
+                rangeSupport: supportsRanges
+            ))
+        }
+        observations.sort {
+            if $0.lastSeenAt != $1.lastSeenAt { return $0.lastSeenAt > $1.lastSeenAt }
+            if $0.provider.rawValue != $1.provider.rawValue { return $0.provider.rawValue < $1.provider.rawValue }
+            return $0.host < $1.host
+        }
+        observations = Array(observations.prefix(maximumEntries))
+        persist()
+    }
+
     public func all() -> [ProviderCDNObservation] {
         observations
+    }
+
+    private static func normalizedHost(_ url: URL) -> String? {
+        guard URLSafetyPolicy.isAllowed(url),
+              let rawHost = url.host?.lowercased(),
+              (1...253).contains(rawHost.count),
+              rawHost.unicodeScalars.allSatisfy({ $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "-") })
+        else { return nil }
+        return rawHost
     }
 
     private func persist() {

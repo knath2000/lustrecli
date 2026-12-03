@@ -8,10 +8,11 @@ import Darwin
 ///
 /// This mirrors the app's `HLSDownloader` LuluStream path. Some provider CDNs (notably LuluStream's
 /// `*.tnmr.org`) accept Apple's URLSession TLS/HTTP fingerprint but reject ffmpeg's with
-/// `403 Forbidden`, and rate-limit concurrent segment requests (`429`), so segments are fetched
-/// sequentially over URLSession and ffmpeg never touches the network.
+/// `403 Forbidden`, and rate-limit concurrent segment requests (`429`). LuluStream therefore stays
+/// sequential; StreamCash uses a small bounded segment fan-out. ffmpeg never touches the network
+/// for these providers.
 enum URLSessionHLSMaterializer {
-    private struct Segment {
+    private struct Segment: Sendable {
         let url: URL
         let keyIndex: Int?
         let ivHex: String?
@@ -19,6 +20,21 @@ enum URLSessionHLSMaterializer {
     }
 
     private static func log(_ message: String) { fputs("URLSessionHLS: \(message)\n", stderr) }
+
+    /// LuluStream's `*.tnmr.org` CDN returns 429 for concurrent segment fetches, so it
+    /// stays sequential. StreamCash tolerates a small fan-out and benefits from it.
+    private static func concurrency(for resolution: ProviderResolution) -> Int {
+        switch resolution.provider {
+        case .streamCash:
+            return 3
+        case .luluStream:
+            return 1
+        case .eporner:
+            return 3
+        default:
+            return 2
+        }
+    }
 
     static func materialize(
         resolution: ProviderResolution,
@@ -44,7 +60,8 @@ enum URLSessionHLSMaterializer {
         // (2) Parse segments + keys.
         let parsed = try parsePlaylist(variantText, base: variantURL)
         guard !parsed.segments.isEmpty else { throw HLSMaterializationError.failed }
-        log("segments=\(parsed.segments.count) keys=\(parsed.keyURLs.count) encrypted=\(parsed.isEncrypted)")
+        let baseConcurrency = concurrency(for: resolution)
+        log("segments=\(parsed.segments.count) keys=\(parsed.keyURLs.count) encrypted=\(parsed.isEncrypted) workers=\(baseConcurrency)")
 
         // (3) Download keys.
         var keys: [Data] = []
@@ -53,52 +70,82 @@ enum URLSessionHLSMaterializer {
             keys.append(data)
             log("downloaded key \(index) (\(data.count) bytes)")
         }
+        let segmentKeys = keys
 
-        // (4) Download segments sequentially (the CDN rate-limits concurrency with 429).
-        var downloaded: Int64 = 0
-        var segmentPaths: [URL] = []
+        // (4) Download and decrypt segments with bounded concurrency. Workers start at the
+        // provider's base fan-out but the adaptive controller drops to a single worker the first
+        // time the CDN rate-limits us (429/403), so an over-eager fan-out self-heals instead of
+        // failing the download. LuluStream already starts at 1. The shared host governor keeps
+        // the aggregate socket count across jobs within `downloadMaxConnectionsPerHost`.
         let totalSegments = parsed.segments.count
         let started = Date()
-        for (index, segment) in parsed.segments.enumerated() {
-            let data = try await fetch(segment.url, headers: headers, kind: "HLS segment", minimumBytes: 1024, disallowHTML: true)
-            let path = work.appendingPathComponent(String(format: "seg_%05d.ts", index))
-            try data.write(to: path, options: .atomic)
-            segmentPaths.append(path)
-            downloaded += Int64(data.count)
-            let completed = Double(index + 1)
-            let elapsed = max(Date().timeIntervalSince(started), 0.001)
-            let rate = Double(downloaded) / elapsed
-            // Segment sizes are similar enough that extrapolating from the average gives the
-            // frontend a usable percentage/ETA before the full size is known.
-            let estimatedTotal = max(downloaded, Int64((Double(downloaded) / completed) * Double(totalSegments)))
-            let eta = rate > 0 ? Int((Double(max(0, estimatedTotal - downloaded)) / rate).rounded()) : nil
-            await onProgress(DownloadProgress(
-                bytesWritten: downloaded,
-                totalBytes: estimatedTotal,
-                phase: .materializing,
-                totalIsEstimated: true,
-                bytesPerSecond: rate,
-                etaSeconds: eta
-            ))
-            if index % 25 == 0 { log("segment \(index + 1)/\(totalSegments) (\(data.count) bytes)") }
+        let queue = SegmentQueue(count: totalSegments)
+        let progress = SegmentProgressBox(startedAt: started)
+        let adaptiveEnabled = AgentConfiguration.load().hlsAdaptiveConcurrencyEnabled
+        await HostConnectionGovernor.shared.setLimit(AgentConfiguration.load().downloadMaxConnectionsPerHost)
+        let controller = AdaptiveConcurrencyController(initialLimit: baseConcurrency)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<min(baseConcurrency, totalSegments) {
+                group.addTask {
+                    while true {
+                        if adaptiveEnabled {
+                            guard await controller.acquire() else { break }
+                        }
+                        guard let index = queue.next() else {
+                            if adaptiveEnabled { await controller.release() }
+                            break
+                        }
+                        let rateLimit: @Sendable () async -> Void = {
+                            guard adaptiveEnabled, await controller.recordRateLimit() else { return }
+                            let limit = await controller.currentLimit
+                            log("CDN rate limited (429/403); reducing HLS workers to \(limit)")
+                        }
+                        do {
+                            let bytes = try await downloadSegment(
+                                index: index,
+                                segment: parsed.segments[index],
+                                parsed: parsed,
+                                segmentKeys: segmentKeys,
+                                headers: headers,
+                                work: work,
+                                onRateLimit: adaptiveEnabled ? rateLimit : nil
+                            )
+                            let snapshot = progress.complete(bytes: Int64(bytes))
+                            let completed = Double(snapshot.completed)
+                            let downloaded = snapshot.bytes
+                            let elapsed = max(Date().timeIntervalSince(started), 0.001)
+                            let rate = Double(downloaded) / elapsed
+                            let estimatedTotal = max(downloaded, Int64((Double(downloaded) / completed) * Double(totalSegments)))
+                            let eta = rate > 0 ? Int((Double(max(0, estimatedTotal - downloaded)) / rate).rounded()) : nil
+                            await onProgress(DownloadProgress(
+                                bytesWritten: downloaded,
+                                totalBytes: estimatedTotal,
+                                phase: .materializing,
+                                totalIsEstimated: true,
+                                bytesPerSecond: rate,
+                                etaSeconds: eta
+                            ))
+                            if index % 25 == 0 { log("segment \(index + 1)/\(totalSegments) (\(bytes) bytes)") }
+                        } catch {
+                            if adaptiveEnabled { await controller.release() }
+                            throw error
+                        }
+                        if adaptiveEnabled { await controller.release() }
+                    }
+                }
+            }
+            try await group.waitForAll()
         }
+        let downloaded = progress.snapshot().bytes
+        log("downloaded \(totalSegments) segments (\(downloaded) bytes)")
 
-        // (5) Decrypt encrypted segments locally.
+        // (5) Concatenate/remux with ffmpeg on local files only.
+        let segmentPaths = (0..<totalSegments).map {
+            work.appendingPathComponent(String(format: "seg_%05d.ts", $0))
+        }
         if parsed.isEncrypted {
             await onProgress(DownloadProgress(bytesWritten: downloaded, phase: .postProcessing, totalIsEstimated: true))
-            for (index, segment) in parsed.segments.enumerated() {
-                guard let keyIndex = segment.keyIndex, keyIndex < keys.count else {
-                    throw HLSMaterializationError.failed
-                }
-                let encrypted = try Data(contentsOf: segmentPaths[index])
-                let iv = try ivData(segment.ivHex, sequence: segment.sequence)
-                let decrypted = try decryptAES128CBC(data: encrypted, key: keys[keyIndex], iv: iv)
-                try decrypted.write(to: segmentPaths[index], options: .atomic)
-            }
-            log("decrypted \(segmentPaths.count) segments")
         }
-
-        // (6) Concatenate/remux with ffmpeg on local files only.
         let concatFile = work.appendingPathComponent("concat.txt")
         let concatList = segmentPaths.map { "file '\($0.path)'" }.joined(separator: "\n")
         try concatList.write(to: concatFile, atomically: true, encoding: .utf8)
@@ -158,7 +205,7 @@ enum URLSessionHLSMaterializer {
         return (variant, variantText)
     }
 
-    private struct ParsedPlaylist {
+    private struct ParsedPlaylist: Sendable {
         let segments: [Segment]
         let keyURLs: [URL]
         let isEncrypted: Bool
@@ -237,12 +284,57 @@ enum URLSessionHLSMaterializer {
 
     // MARK: - Networking
 
+    /// Fetches, optionally decrypts, and writes a single segment. The host governor is held only
+    /// around the network fetch so slower local decryption does not consume a connection slot.
+    private static func downloadSegment(
+        index: Int,
+        segment: Segment,
+        parsed: ParsedPlaylist,
+        segmentKeys: [Data],
+        headers: [String: String],
+        work: URL,
+        onRateLimit: (@Sendable () async -> Void)?
+    ) async throws -> Int {
+        let host = segment.url.host ?? ""
+        await HostConnectionGovernor.shared.acquire(host: host)
+        let encrypted: Data
+        do {
+            encrypted = try await fetch(
+                segment.url,
+                headers: headers,
+                kind: "HLS segment",
+                minimumBytes: 1024,
+                disallowHTML: true,
+                onRateLimit: onRateLimit
+            )
+        } catch {
+            await HostConnectionGovernor.shared.release(host: host)
+            throw error
+        }
+        await HostConnectionGovernor.shared.release(host: host)
+
+        let finalData: Data
+        if parsed.isEncrypted {
+            guard let keyIndex = segment.keyIndex, keyIndex < segmentKeys.count else {
+                throw HLSMaterializationError.failed
+            }
+            let iv = try ivData(segment.ivHex, sequence: segment.sequence)
+            finalData = try decryptAES128CBC(data: encrypted, key: segmentKeys[keyIndex], iv: iv)
+        } else {
+            finalData = encrypted
+        }
+        let path = work.appendingPathComponent(String(format: "seg_%05d.ts", index))
+        try finalData.write(to: path, options: .atomic)
+        return finalData.count
+    }
+
     private static func fetch(
         _ url: URL,
         headers: [String: String],
         kind: String,
         minimumBytes: Int? = nil,
-        disallowHTML: Bool = false
+        disallowHTML: Bool = false,
+        onRateLimit: (@Sendable () async -> Void)? = nil
     ) async throws -> Data {
         var lastError: Error?
         for attempt in 1...6 {
@@ -252,7 +344,12 @@ enum URLSessionHLSMaterializer {
                 for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
                 let (data, response) = try await URLSession.shared.data(for: request)
                 guard let http = response as? HTTPURLResponse else { throw HLSMaterializationError.failed }
-                if http.statusCode == 429 || http.statusCode == 408 || (500...599).contains(http.statusCode) {
+                // 403 is retryable only for segment fetches (`onRateLimit != nil`) because a WAF
+                // rejection under concurrency looks like 403; playlists/keys keep their old
+                // immediate-failure behavior.
+                let forbiddenUnderLoad = http.statusCode == 403 && onRateLimit != nil
+                if http.statusCode == 429 || http.statusCode == 408 || forbiddenUnderLoad || (500...599).contains(http.statusCode) {
+                    if http.statusCode == 429 || forbiddenUnderLoad { await onRateLimit?() }
                     let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
                     let delay = min(max(retryAfter ?? Double(attempt) * 1.5, 0.5), 30)
                     log("\(kind) \(url.lastPathComponent) HTTP \(http.statusCode); retry in \(String(format: "%.1f", delay))s")
@@ -340,5 +437,54 @@ enum URLSessionHLSMaterializer {
         guard status == kCCSuccess else { throw HLSMaterializationError.failed }
         out.removeSubrange(length..<out.count)
         return out
+    }
+}
+
+private final class SegmentQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private let count: Int
+    private var nextIndex = 0
+
+    init(count: Int) {
+        self.count = count
+    }
+
+    func next() -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard nextIndex < count else { return nil }
+        let value = nextIndex
+        nextIndex += 1
+        return value
+    }
+}
+
+private final class SegmentProgressBox: @unchecked Sendable {
+    struct Snapshot {
+        let bytes: Int64
+        let completed: Int
+    }
+
+    private let lock = NSLock()
+    private var bytes: Int64 = 0
+    private var completed = 0
+    let startedAt: Date
+
+    init(startedAt: Date) {
+        self.startedAt = startedAt
+    }
+
+    func complete(bytes newBytes: Int64) -> Snapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        bytes += newBytes
+        completed += 1
+        return Snapshot(bytes: bytes, completed: completed)
+    }
+
+    func snapshot() -> Snapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return Snapshot(bytes: bytes, completed: completed)
     }
 }

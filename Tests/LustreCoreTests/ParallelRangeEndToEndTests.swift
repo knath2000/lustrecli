@@ -9,7 +9,7 @@ final class ParallelRangeEndToEndTests: XCTestCase {
         defer { unsetenv("LUSTRE_TEST_SKIP_SAFETY") }
         try await TestServer.withServer { port, baseURL in
             try FileManager.default.createDirectory(at: LoopbackTestServer.tmpDirectory, withIntermediateDirectories: true)
-            let data = Data((0..<128 * 1024).map { UInt8($0 & 0xFF) })
+            let data = Data((0..<4 * 1024 * 1024).map { UInt8($0 & 0xFF) })
             try data.write(to: LoopbackTestServer.tmpDirectory.appending(path: "source.bin"))
             let server = LoopbackTestServer(port: port, sourcePath: LoopbackTestServer.tmpDirectory.appending(path: "source.bin"))
             try await server.start()
@@ -28,7 +28,7 @@ final class ParallelRangeEndToEndTests: XCTestCase {
                 destinationDirectory: downloadDirectory,
                 destinationFilename: destination,
                 maxStreams: 4,
-                chunkSize: 16 * 1024,
+                chunkSize: 1_024 * 1_024,
                 resumeState: nil,
                 onProgress: { progress in
                     await capturedBox.append(progress.bytesWritten)
@@ -80,6 +80,7 @@ actor LoopbackTestServer {
     }
 
     func start() throws {
+        signal(SIGPIPE, SIG_IGN)
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw NSError(domain: "TestServer", code: 1) }
         var one: Int32 = 1
@@ -140,7 +141,13 @@ actor LoopbackTestServer {
         var response = Data(headers.utf8)
         response.append(body)
         response.withUnsafeBytes { raw in
-            _ = write(fd, raw.baseAddress, raw.count)
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let result = write(fd, base.advanced(by: written), raw.count - written)
+                if result <= 0 { return }
+                written += result
+            }
         }
     }
 

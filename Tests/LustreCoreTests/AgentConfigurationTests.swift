@@ -9,6 +9,31 @@ final class AgentConfigurationTests: XCTestCase {
         XCTAssertEqual(configuration.downloadMaxStreamsPerJob, 8)
         XCTAssertEqual(configuration.downloadResumeTTLHours, 72)
         XCTAssertFalse(configuration.downloadBenchEnabled)
+        XCTAssertEqual(configuration.downloadMaxConnectionsPerHost, 0)
+        XCTAssertTrue(configuration.hlsAdaptiveConcurrencyEnabled)
+    }
+
+    func testMaxConnectionsPerHostClamped() {
+        XCTAssertEqual(AgentConfiguration(downloadMaxConnectionsPerHost: -4).downloadMaxConnectionsPerHost, 0)
+        XCTAssertEqual(AgentConfiguration(downloadMaxConnectionsPerHost: 999).downloadMaxConnectionsPerHost, 64)
+    }
+
+    func testLegacyConfigWithoutNewKeysKeepsParallelRangeEnabled() throws {
+        // Regression guard: an existing agent_config.json predating the newer keys must keep its
+        // parallel-range setting instead of failing to decode and resetting to `.default`.
+        let legacy = """
+        {
+          "downloadBenchEnabled" : false,
+          "downloadMaxStreamsPerJob" : 4,
+          "downloadParallelRangeEnabled" : true,
+          "downloadResumeTTLHours" : 72
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(AgentConfiguration.self, from: legacy)
+        XCTAssertTrue(decoded.downloadParallelRangeEnabled)
+        XCTAssertEqual(decoded.downloadMaxStreamsPerJob, 4)
+        XCTAssertEqual(decoded.downloadMaxConnectionsPerHost, 0)
+        XCTAssertTrue(decoded.hlsAdaptiveConcurrencyEnabled)
     }
 
     func testMaxStreamsClampedToEight() {

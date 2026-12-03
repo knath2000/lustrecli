@@ -72,6 +72,7 @@ enum FFmpegHLSMaterializer {
         }
         arguments += [
             "-rw_timeout", "30000000", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "10", "-reconnect_max_retries", "5", "-reconnect_delay_total_max", "30",
+            "-http_multiple", "1", "-http_persistent", "1",
             "-i", quality.url.absoluteString, "-map", "0", "-c", "copy",
             "-f", "mp4", partial.path
         ]

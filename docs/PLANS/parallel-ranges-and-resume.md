@@ -1,6 +1,6 @@
 # Plan: parallel range downloads and resume for LustreAgent
 
-Status: draft, awaiting user decisions on the open questions at the end.
+Status: implemented and deployed locally on 2026-12-02. See `docs/SESSION_2026_12_02_TRANSFER_THROUGHPUT.md` for the final dynamic-chunk design, measurements, and runtime notes. The original phase plan below is retained as design history.
 Owner: Lustre maintainer
 Date: 2026-09-02
 Source analysis: this conversation, against `main` at `cdb0536 fix(cloud): accept fractional-second ISO-8601 timestamps in collection store`.

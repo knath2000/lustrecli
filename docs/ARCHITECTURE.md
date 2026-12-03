@@ -50,6 +50,10 @@ Creating a job durably acknowledges it as `queued` immediately. The scheduler st
 
 - Completed files are saved under `~/Downloads/Lustre`.
 - CloudAta and MixDrop requests add `Range: bytes=0-` unless the resolver already supplied a range.
+- Direct media can opt into a parallel range scheduler (`downloadParallelRangeEnabled`, off by default). It probes HEAD plus a one-byte range, then uses a dynamic 8 MB chunk queue with one connection per worker; slow connections are recycled, partial files are sparsely preallocated with `truncate`, and an ignored/mid-flight `Range` falls back to single-stream instead of writing at a bad offset. The probe result is recorded per host in `provider-cdn-observations.json` (`rangeSupport`). Any resolver that emits a `mediaKind == .direct` quality uses this path, including app-assisted resolutions. See `docs/SESSION_2026_12_02_TRANSFER_THROUGHPUT.md` and `docs/SESSION_2026_12_02_CHUNKED_DOWNLOAD_ROLLOUT.md`.
+- A process-wide `HostConnectionGovernor` caps simultaneous connections per host (`downloadMaxConnectionsPerHost`, `0` = unlimited) across concurrent jobs. The range downloader holds one slot per chunk and the URLSession HLS path holds one slot per segment network fetch.
+- URLSession HLS uses adaptive segment concurrency (`hlsAdaptiveConcurrencyEnabled`, default on): workers start at the provider's base fan-out (three for StreamCash/Eporner, one for LuluStream because its CDN returns 429, two otherwise) and permanently drop to one worker on the first `429`/`403`. AES-128 segments are decrypted inline before writing. The ffmpeg HLS path used by Vidara/PMVHaven passes `-http_multiple 1 -http_persistent 1`.
+- Eporner is resolved by the app through yt-dlp. The app hands the selected `.mp4`/`.m3u8` URL to the Agent as an `eporner` assisted resolution, so direct media uses the range scheduler and HLS uses the three-worker URLSession path. If that URL expires or is rejected, the Agent clears it, re-resolves the source page once through generic yt-dlp, and retries. Generic yt-dlp materialization uses `--concurrent-fragments 4` for fragmented formats.
 - Downloads accept only video, audio, or `application/octet-stream` response types, reject non-2xx responses and undersized payloads, and never finalize typical error documents as media.
 - URLSession writes to a temporary location; Lustre moves it to a `.part` file and atomically renames that to the final sanitized filename after validation.
 - Pause/cancel cancels the active transfer. Resume/retry queues a fresh resolution, never an expired CDN URL.
@@ -176,6 +180,7 @@ Feed search is an agent-owned extension of the structured feed contract rather t
 5. Add server-backed pagination as job histories grow.
 6. Make the current single-transfer scheduler limit configurable and add per-destination limits.
 7. Add resumable `.part` transfers and bounded automatic re-resolution for expired media responses.
+8. Extend the assisted-resolution handoff to the remaining yt-dlp progressive providers (resolve-only, then range-download) one provider at a time, keeping yt-dlp as the fallback for fragmented/DASH formats. The per-host governor and adaptive HLS concurrency that make this safe are already in place.
 
 ## Validation
 

@@ -33,6 +33,14 @@ final class GenericYtDlpTests: XCTestCase {
 
         XCTAssertEqual(try PornHubYtDlp.genericMetadataArguments(source: source).last, source.absoluteString)
         XCTAssertTrue(try PornHubYtDlp.genericMaterializationArguments(source: source, formatSelector: "v1+a1", directory: directory).contains("v1+a1"))
+        let fragmented = try PornHubYtDlp.genericMaterializationArguments(
+            source: source,
+            formatSelector: "v1+a1",
+            directory: directory,
+            concurrentFragments: 4
+        )
+        let fragmentIndex = try XCTUnwrap(fragmented.firstIndex(of: "--concurrent-fragments"))
+        XCTAssertEqual(fragmented[fragmentIndex + 1], "4")
         XCTAssertThrowsError(try PornHubYtDlp.genericMetadataArguments(source: URL(string: "http://example.com/watch")!))
         XCTAssertThrowsError(try PornHubYtDlp.genericMetadataArguments(source: URL(string: "https://127.0.0.1/watch")!))
         XCTAssertThrowsError(try PornHubYtDlp.genericMaterializationArguments(source: source, formatSelector: "best;rm", directory: directory))

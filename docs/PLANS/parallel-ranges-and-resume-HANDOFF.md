@@ -1,5 +1,7 @@
 # Handoff: parallel range downloads and resume
 
+Status: implemented and deployed locally on 2026-12-02. The downloader now uses a dynamic 8 MB chunk queue with slow-connection recycling; see `docs/SESSION_2026_12_02_TRANSFER_THROUGHPUT.md`. This handoff remains as design history.
+
 This file is the entry point for the next session that picks up the work
 designed in `parallel-ranges-and-resume.md`. It exists because the original
 session ended under a system-level instruction that forbade code edits; the

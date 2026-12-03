@@ -4,6 +4,80 @@ import LustreCore
 import XCTest
 
 final class AgentServiceTests: XCTestCase {
+    func testAssistedMediaFailureReResolvesOnceAndCompletes() async throws {
+        let database = FileManager.default.temporaryDirectory.appending(path: "lustre-agent-assisted-fallback-\(UUID().uuidString).sqlite3")
+        let downloads = FileManager.default.temporaryDirectory.appending(path: "lustre-agent-assisted-fallback-output-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer {
+            try? FileManager.default.removeItem(at: database)
+            try? FileManager.default.removeItem(at: downloads)
+        }
+        let source = URL(string: "https://www.eporner.com/video-example")!
+        let assisted = AssistedResolution(
+            mediaURL: URL(string: "https://cdn.eporner.com/video/example/master.m3u8?token=expired")!,
+            headers: ["Referer": "https://www.eporner.com/"],
+            mediaKind: .hls,
+            title: "Example",
+            resolutionMethod: "Eporner app resolution"
+        )
+        let directCalls = InvocationCounter()
+        let ytDlpCalls = InvocationCounter()
+        let generic = ProviderResolution(
+            sourcePageURL: source,
+            provider: .ytDlp,
+            title: "Example",
+            qualities: [
+                ResolvedQuality(
+                    label: "720p MP4",
+                    url: source,
+                    resolutionMethod: "Generic yt-dlp",
+                    mediaKind: .ytDlp,
+                    formatSelector: "v720+a1"
+                )
+            ],
+            trace: []
+        )
+        let service = try AgentService(
+            databaseURL: database,
+            downloadsDirectory: downloads,
+            automaticallyStartsDownloads: false,
+            hlsMaterializer: { _, _, _, _ in
+                await directCalls.increment()
+                throw AssistedMediaExpiredError()
+            },
+            genericYtDlpResolver: { _ in generic },
+            ytDlpMaterializer: { _, _, directory, _ in
+                await ytDlpCalls.increment()
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                let output = directory.appending(path: "eporner-fallback.mp4")
+                try Data(repeating: 3, count: 1024).write(to: output)
+                return output
+            }
+        )
+        let job = try await service.createJob(CreateJobRequest(
+            sourcePageURL: source,
+            title: "Example",
+            preferredQualityLabel: "720p MP4",
+            qualitySelector: StableQualitySelector(provider: .eporner, mediaKind: .hls),
+            assistedResolution: assisted
+        ))
+
+        await service.processQueuedJob(id: job.id)
+        let queuedJob = try await service.job(id: job.id)
+        let queued = try XCTUnwrap(queuedJob)
+        XCTAssertEqual(queued.status, .queued)
+        XCTAssertNil(queued.assistedResolution)
+        XCTAssertTrue(queued.logs?.contains(where: { $0.message.contains("Assisted media expired") }) == true)
+
+        await service.processQueuedJob(id: job.id)
+        let completedJob = try await service.job(id: job.id)
+        let completed = try XCTUnwrap(completedJob)
+        XCTAssertEqual(completed.status, .completed)
+        let directCount = await directCalls.value()
+        let ytDlpCount = await ytDlpCalls.value()
+        XCTAssertEqual(directCount, 1)
+        XCTAssertEqual(ytDlpCount, 1)
+    }
+
     func testCloudResolvedMP4UsesStagingTransferForLocalDestination() async throws {
         let database = FileManager.default.temporaryDirectory.appending(path: "lustre-agent-cloud-stage-\(UUID().uuidString).sqlite3")
         let downloads = FileManager.default.temporaryDirectory.appending(path: "lustre-agent-cloud-stage-output-\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -1201,5 +1275,19 @@ private actor CompletionTracker {
 
     func isCompleted() -> Bool {
         completed
+    }
+}
+
+private struct AssistedMediaExpiredError: Error {}
+
+private actor InvocationCounter {
+    private var count = 0
+
+    func increment() {
+        count += 1
+    }
+
+    func value() -> Int {
+        count
     }
 }
