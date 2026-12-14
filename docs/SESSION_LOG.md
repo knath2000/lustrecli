@@ -1,5 +1,18 @@
 # Session Log
 
+## 2026-12-13 — Vidara HLS ffmpeg reconnect loop and `.woff` segments
+
+Full details: `docs/SESSION_2026_12_13_VIDARA_HLS_RECONNECT_FIX.md`.
+
+- Diagnosed a Vidara 720p download that never progressed in ffmpeg and repeatedly fell back to URLSession. The manifest was healthy: 1009 VOD segments named `*.woff` containing MPEG-TS, and a 211,054-byte playlist.
+- Root cause 1: `-reconnect_streamed 1` treated the playlist EOF as a live-stream disconnect and reconnected forever (`Will reconnect at 211054 ... error=End of file`), so ffmpeg never opened the first segment. The stall watchdog killed each attempt after 90 seconds; three attempts then fell back to URLSession.
+- Root cause 2: `.woff` is not in ffmpeg's default `allowed_segment_extensions`. `-extension_picky 0` already permits the MPEG-TS/`.woff` mismatch; adding `woff` to the list alone is not enough.
+- Changed `-reconnect_streamed` to `0`, kept `-reconnect 1` for transient errors, kept `-extension_picky 0`, and added `woff` alongside `woff2` in Vidara's allow-list.
+- Added argument/regression tests. `swift test --filter FFmpegHLSMaterializerTests` passes 6/6; release build succeeds.
+- Rebuilt and installed Runtime 23 (backups `*.bak-20261213201328`). Launchd needed a bootout/bootstrap to refresh its cached code requirement; health is `ok`, `activeJobs 0`.
+- Live agent test: ffmpeg reached 76 MB in 20 seconds and 105 MB at cancellation with no fallback; the temporary job and partial file were removed. The user's restarted real download then reached 123.7 MB / 1.69 GB (7.3%) through ffmpeg with the corrected arguments.
+- Follow-up: surface ffmpeg stderr and fail fast on manifest-reconnect or extension errors.
+
 ## 2026-12-02 — Chunked-download rollout: adaptive HLS concurrency, per-host governor, range observations
 
 Full details: `docs/SESSION_2026_12_02_CHUNKED_DOWNLOAD_ROLLOUT.md`.

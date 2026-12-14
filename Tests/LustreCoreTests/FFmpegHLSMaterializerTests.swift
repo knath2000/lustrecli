@@ -25,6 +25,11 @@ final class FFmpegHLSMaterializerTests: XCTestCase {
         XCTAssertTrue(arguments.contains("-reconnect"))
         XCTAssertTrue(arguments.contains("-rw_timeout"))
         XCTAssertFalse(arguments.contains("+faststart"))
+
+        // A VOD HLS manifest must not be treated as a live stream: `-reconnect_streamed 1`
+        // reconnects forever at the manifest EOF and prevents segment downloads.
+        let reconnectStreamedIndex = try XCTUnwrap(arguments.firstIndex(of: "-reconnect_streamed"))
+        XCTAssertEqual(arguments[reconnectStreamedIndex + 1], "0")
     }
 
     func testVidaraAllowsObfuscatedSegmentsWithoutRelaxingOtherProviders() throws {
@@ -39,13 +44,35 @@ final class FFmpegHLSMaterializerTests: XCTestCase {
 
         let vidara = try FFmpegHLSMaterializer.arguments(for: quality, partial: partial, provider: .vidara)
         let allowedIndex = try XCTUnwrap(vidara.firstIndex(of: "-allowed_segment_extensions"))
-        XCTAssertTrue(vidara[allowedIndex + 1].split(separator: ",").contains("woff2"))
+        let allowedSegments = vidara[allowedIndex + 1].split(separator: ",")
+        XCTAssertTrue(allowedSegments.contains("woff"))
+        XCTAssertTrue(allowedSegments.contains("woff2"))
         let pickyIndex = try XCTUnwrap(vidara.firstIndex(of: "-extension_picky"))
         XCTAssertEqual(vidara[pickyIndex + 1], "0")
 
         let lulu = try FFmpegHLSMaterializer.arguments(for: quality, partial: partial, provider: .luluStream)
         XCTAssertFalse(lulu.contains("-allowed_segment_extensions"))
         XCTAssertFalse(lulu.contains("-extension_picky"))
+    }
+
+    func testVidaraDoesNotUseStreamReconnectForVODPlaylists() throws {
+        let quality = ResolvedQuality(
+            label: "720p",
+            url: URL(string: "https://media.example/index_1280x720.m3u8")!,
+            headers: ["Referer": "https://vidara.so/"],
+            resolutionMethod: "Vidara API + HLS",
+            mediaKind: .hls
+        )
+
+        let arguments = try FFmpegHLSMaterializer.arguments(
+            for: quality,
+            partial: URL(fileURLWithPath: "/tmp/fixture.mp4.part"),
+            provider: .vidara
+        )
+
+        let reconnectStreamedIndex = try XCTUnwrap(arguments.firstIndex(of: "-reconnect_streamed"))
+        XCTAssertEqual(arguments[reconnectStreamedIndex + 1], "0")
+        XCTAssertTrue(arguments.contains("-reconnect"))
     }
 
     func testArgumentsRejectHeaderCRLFInjection() {

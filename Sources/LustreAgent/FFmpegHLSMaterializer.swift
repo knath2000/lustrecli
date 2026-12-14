@@ -64,14 +64,23 @@ enum FFmpegHLSMaterializer {
             arguments += ["-headers", headerLines.joined(separator: "\r\n") + "\r\n"]
         }
         if provider == .vidara {
+            // Vidara serves MPEG-TS segments behind `.woff`/`.woff2` aliases. `extension_picky 0`
+            // is required because ffmpeg compares the detected MPEG-TS format against the URL
+            // extension; listing the aliases alone is not enough. Keep both names here so the
+            // allow-list stays explicit if ffmpeg tightens its defaults again.
             arguments += [
                 "-allowed_segment_extensions",
-                "3gp,aac,avi,ac3,eac3,flac,mkv,m3u8,m4a,m4s,m4v,mpg,mov,mp2,mp3,mp4,mpeg,mpegts,ogg,ogv,oga,ts,vob,vtt,wav,webvtt,cmfv,cmfa,ec3,fmp4,html,woff2",
+                "3gp,aac,avi,ac3,eac3,flac,mkv,m3u8,m4a,m4s,m4v,mpg,mov,mp2,mp3,mp4,mpeg,mpegts,ogg,ogv,oga,ts,vob,vtt,wav,webvtt,cmfv,cmfa,ec3,fmp4,html,woff,woff2",
                 "-extension_picky", "0"
             ]
         }
+        // `-reconnect_streamed 1` must not be used for HLS playlists. On a VOD playlist ffmpeg
+        // reaches EOF at the end of the 211 KB manifest and reconnects in a loop instead of
+        // reading the first segment ("Will reconnect at ... error=End of file"). The HLS demuxer
+        // already reconnects failed segment requests; `-reconnect 1` keeps transient network-error
+        // recovery without treating the manifest EOF as a live-stream disconnect.
         arguments += [
-            "-rw_timeout", "30000000", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "10", "-reconnect_max_retries", "5", "-reconnect_delay_total_max", "30",
+            "-rw_timeout", "30000000", "-reconnect", "1", "-reconnect_streamed", "0", "-reconnect_delay_max", "10", "-reconnect_max_retries", "5", "-reconnect_delay_total_max", "30",
             "-http_multiple", "1", "-http_persistent", "1",
             "-i", quality.url.absoluteString, "-map", "0", "-c", "copy",
             "-f", "mp4", partial.path
