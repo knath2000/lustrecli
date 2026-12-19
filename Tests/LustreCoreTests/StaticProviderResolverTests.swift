@@ -2,6 +2,25 @@ import LustreCore
 import XCTest
 
 final class StaticProviderResolverTests: XCTestCase {
+    func testDirectHLSPlaylistResolvesAsHLSQuality() async throws {
+        let playlistURL = URL(string: "https://s10-s501740.97bf1.com/hls/bKgOttQk34jq4PQ3z1M23Mrx5BAXNZrV/index_1280x720.m3u8")!
+        let resolver = StaticProviderResolver(
+            fetch: { _, _ in
+                XCTFail("Direct media URLs must not fetch a page.")
+                throw ProviderResolverError.network("unexpected fetch")
+            },
+            randomSuffix: { "unused" },
+            nowMilliseconds: { "0" }
+        )
+
+        let resolution = try await resolver.resolve(url: playlistURL)
+
+        XCTAssertEqual(resolution.provider, .direct)
+        XCTAssertEqual(resolution.qualities.map(\.label), ["stream"])
+        XCTAssertEqual(resolution.qualities.map(\.mediaKind), [.hls])
+        XCTAssertEqual(resolution.qualities.first?.url, playlistURL)
+    }
+
     func testResolvesPMVHavenTargetMediaAndExcludesRecommendationPreviews() async throws {
         let pageURL = URL(string: "https://pmvhaven.com/video/finisher-deluxe_677a811ae84743c58890e792")!
         let resolver = StaticProviderResolver(

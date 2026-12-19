@@ -53,6 +53,13 @@ final class FFmpegHLSMaterializerTests: XCTestCase {
         let lulu = try FFmpegHLSMaterializer.arguments(for: quality, partial: partial, provider: .luluStream)
         XCTAssertFalse(lulu.contains("-allowed_segment_extensions"))
         XCTAssertFalse(lulu.contains("-extension_picky"))
+
+        // Bare direct HLS links on the 97bf1 CDN use the same `.woff` MPEG-TS aliases.
+        let direct = try FFmpegHLSMaterializer.arguments(for: quality, partial: partial, provider: .direct)
+        let directAllowedIndex = try XCTUnwrap(direct.firstIndex(of: "-allowed_segment_extensions"))
+        XCTAssertTrue(direct[directAllowedIndex + 1].split(separator: ",").contains("woff"))
+        let directPickyIndex = try XCTUnwrap(direct.firstIndex(of: "-extension_picky"))
+        XCTAssertEqual(direct[directPickyIndex + 1], "0")
     }
 
     func testVidaraDoesNotUseStreamReconnectForVODPlaylists() throws {

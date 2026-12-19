@@ -252,6 +252,11 @@ public enum PornHubYtDlp {
 
     private static func hasVideo(_ format: [String: Any]) -> Bool {
         if let codec = (format["vcodec"] as? String)?.lowercased() { return codec != "none" }
+        // Some extractors (PornOne's html5 formats, generic HLS entries) omit `vcodec` or emit
+        // `vcodec: null` but still describe the video track through `video_ext`/`height`.
+        if let videoExt = (format["video_ext"] as? String)?.lowercased(), !videoExt.isEmpty, videoExt != "none" {
+            return true
+        }
         return number(format["height"]) > 0
     }
 
@@ -259,12 +264,18 @@ public enum PornHubYtDlp {
         ((format["acodec"] as? String)?.lowercased()).map { $0 != "none" } ?? false
     }
 
+    private static func isAbsentJSONValue(_ value: Any?) -> Bool {
+        guard let value else { return true }
+        return value is NSNull
+    }
+
     private static func isCombinedFormat(_ format: [String: Any], mediaURL: URL) -> Bool {
         if hasAudio(format) { return true }
-        // PornHub's direct progressive MP4 entries currently omit both codec
-        // fields even though each file contains audio and video. An explicit
-        // `acodec: none` still means video-only and must never be treated as complete.
-        guard format["vcodec"] == nil, format["acodec"] == nil else { return false }
+        // PornHub's direct progressive MP4 entries and PornOne's html5 formats omit codec fields
+        // (or serialize them as JSON null) even though each file contains audio and video. An
+        // explicit `acodec: none` / `vcodec: none` still means single-stream and must never be
+        // treated as complete.
+        guard isAbsentJSONValue(format["vcodec"]), isAbsentJSONValue(format["acodec"]) else { return false }
         let protocolName = (format["protocol"] as? String)?.lowercased()
         let ext = ((format["ext"] as? String) ?? mediaURL.pathExtension).lowercased()
         return protocolName == "https" && ["mp4", "webm", "mov"].contains(ext)

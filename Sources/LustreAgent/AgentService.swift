@@ -1033,13 +1033,28 @@ public actor AgentService {
                 quality.mediaKind == selector.mediaKind &&
                 (selector.formatSelector == nil || quality.formatSelector == selector.formatSelector)
             }
-            if let exact = candidates.first(where: { $0.label == preferredLabel }) { return exact }
+            if let preferredLabel,
+               let exact = candidates.first(where: {
+                   $0.label.caseInsensitiveCompare(preferredLabel) == .orderedSame
+               }) { return exact }
             if let first = candidates.first { return first }
         }
         guard let preferredLabel = preferredLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !preferredLabel.isEmpty else {
             return resolution.qualities.first
         }
-        return resolution.qualities.first { $0.label == preferredLabel }
+        if let exact = resolution.qualities.first(where: {
+            $0.label.caseInsensitiveCompare(preferredLabel) == .orderedSame
+        }) {
+            return exact
+        }
+        // The app's UI labels the top progressive quality simply "MP4"/"Video"/"stream".
+        // Provider metadata names it "720p MP4" etc.; accept a token match so legacy queued
+        // jobs and re-resolutions still select the best matching quality.
+        let genericTokens: Set<String> = ["MP4", "M4V", "MOV", "WEBM", "MKV", "HLS", "VIDEO", "STREAM"]
+        guard genericTokens.contains(preferredLabel.uppercased()) else { return nil }
+        return resolution.qualities.first { quality in
+            quality.label.uppercased().split(separator: " ").contains { $0 == Substring(preferredLabel.uppercased()) }
+        }
     }
 
     private func validatedMyDaddyTransfer(

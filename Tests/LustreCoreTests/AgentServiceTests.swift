@@ -4,6 +4,95 @@ import LustreCore
 import XCTest
 
 final class AgentServiceTests: XCTestCase {
+    func testLegacyDirectHLSJobSelectsHLSQualityWithoutAssistedResolution() async throws {
+        let database = FileManager.default.temporaryDirectory.appending(path: "lustre-agent-direct-hls-\(UUID().uuidString).sqlite3")
+        let downloads = FileManager.default.temporaryDirectory.appending(path: "lustre-agent-direct-hls-output-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer {
+            try? FileManager.default.removeItem(at: database)
+            try? FileManager.default.removeItem(at: downloads)
+        }
+        let source = URL(string: "https://s10-s501740.97bf1.com/hls/bKgOttQk34jq4PQ3z1M23Mrx5BAXNZrV/index_1280x720.m3u8")!
+        let hlsCalls = InvocationCounter()
+        let service = try AgentService(
+            databaseURL: database,
+            downloadsDirectory: downloads,
+            automaticallyStartsDownloads: false,
+            hlsMaterializer: { _, quality, directory, _ in
+                await hlsCalls.increment()
+                XCTAssertEqual(quality.mediaKind, .hls)
+                XCTAssertEqual(quality.label, "stream")
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                let output = directory.appending(path: "direct-hls.mp4")
+                try Data(repeating: 4, count: 1_024).write(to: output)
+                return output
+            }
+        )
+        let job = try await service.createJob(CreateJobRequest(
+            sourcePageURL: source,
+            title: "index_1280x720.m3u8",
+            preferredQualityLabel: "stream",
+            qualitySelector: StableQualitySelector(provider: .direct, mediaKind: .hls)
+        ))
+
+        await service.processQueuedJob(id: job.id)
+
+        let storedJob = try await service.job(id: job.id)
+        let stored = try XCTUnwrap(storedJob)
+        XCTAssertEqual(stored.status, .completed)
+        let count = await hlsCalls.value()
+        XCTAssertEqual(count, 1)
+    }
+
+    func testLegacyMP4LabelSelectsHighestGenericYtDlpQuality() async throws {
+        let database = FileManager.default.temporaryDirectory.appending(path: "lustre-agent-mp4-label-\(UUID().uuidString).sqlite3")
+        let downloads = FileManager.default.temporaryDirectory.appending(path: "lustre-agent-mp4-label-output-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer {
+            try? FileManager.default.removeItem(at: database)
+            try? FileManager.default.removeItem(at: downloads)
+        }
+        let source = URL(string: "https://pornone.com/threesome/persia-paradise-and-juicy-juice/279922833/")!
+        let ytDlpCalls = InvocationCounter()
+        let generic = ProviderResolution(
+            sourcePageURL: source,
+            provider: .ytDlp,
+            title: "Persia Paradise And Juicy Juice",
+            qualities: [
+                ResolvedQuality(label: "720p MP4", url: source, resolutionMethod: "Agent generic yt-dlp metadata", mediaKind: .ytDlp, formatSelector: "720p"),
+                ResolvedQuality(label: "480p MP4", url: source, resolutionMethod: "Agent generic yt-dlp metadata", mediaKind: .ytDlp, formatSelector: "480p")
+            ],
+            trace: []
+        )
+        let service = try AgentService(
+            databaseURL: database,
+            downloadsDirectory: downloads,
+            automaticallyStartsDownloads: false,
+            genericYtDlpResolver: { _ in generic },
+            ytDlpMaterializer: { _, quality, directory, _ in
+                await ytDlpCalls.increment()
+                XCTAssertEqual(quality.label, "720p MP4")
+                XCTAssertEqual(quality.formatSelector, "720p")
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                let output = directory.appending(path: "pornone-720.mp4")
+                try Data(repeating: 5, count: 1_024).write(to: output)
+                return output
+            }
+        )
+        let job = try await service.createJob(CreateJobRequest(
+            sourcePageURL: source,
+            title: "Persia Paradise And Juicy Juice",
+            preferredQualityLabel: "MP4",
+            qualitySelector: StableQualitySelector(provider: .direct, mediaKind: .direct)
+        ))
+
+        await service.processQueuedJob(id: job.id)
+
+        let storedJob = try await service.job(id: job.id)
+        let stored = try XCTUnwrap(storedJob)
+        XCTAssertEqual(stored.status, .completed)
+        let count = await ytDlpCalls.value()
+        XCTAssertEqual(count, 1)
+    }
+
     func testAssistedMediaFailureReResolvesOnceAndCompletes() async throws {
         let database = FileManager.default.temporaryDirectory.appending(path: "lustre-agent-assisted-fallback-\(UUID().uuidString).sqlite3")
         let downloads = FileManager.default.temporaryDirectory.appending(path: "lustre-agent-assisted-fallback-output-\(UUID().uuidString)", directoryHint: .isDirectory)

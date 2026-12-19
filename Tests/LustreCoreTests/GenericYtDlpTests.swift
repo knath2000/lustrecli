@@ -4,6 +4,26 @@ import LustreCore
 import XCTest
 
 final class GenericYtDlpTests: XCTestCase {
+    func testGenericMetadataAcceptsPornOneFormatsWithNullCodecFields() throws {
+        let source = URL(string: "https://pornone.com/threesome/persia-paradise-and-juicy-juice/279922833/")!
+        let data = Data(#"""
+        {
+          "title":"Persia Paradise And Juicy Juice",
+          "formats":[
+            {"format_id":"480p","ext":"mp4","height":480,"vcodec":null,"protocol":"https","video_ext":"mp4","audio_ext":"none","url":"https://s309.pornone.com/vid2/a/480.mp4?lang=en"},
+            {"format_id":"720p","ext":"mp4","height":720,"vcodec":null,"protocol":"https","video_ext":"mp4","audio_ext":"none","url":"https://s313.pornone.com/vid2/b/720.mp4?lang=en"}
+          ]
+        }
+        """#.utf8)
+
+        let resolution = try PornHubYtDlp.parseGenericMetadata(data, source: source)
+
+        XCTAssertEqual(resolution.provider, .ytDlp)
+        XCTAssertEqual(resolution.qualities.map(\.label), ["720p MP4", "480p MP4"])
+        XCTAssertEqual(resolution.qualities.map(\.formatSelector), ["720p", "480p"])
+        XCTAssertEqual(resolution.qualities.map(\.mediaKind), [.ytDlp, .ytDlp])
+    }
+
     func testGenericMetadataProjectionKeepsSelectorsButNotMediaURLs() throws {
         let source = URL(string: "https://www.eporner.com/video-example")!
         let data = Data(#"""

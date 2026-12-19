@@ -63,11 +63,12 @@ enum FFmpegHLSMaterializer {
         if !headerLines.isEmpty {
             arguments += ["-headers", headerLines.joined(separator: "\r\n") + "\r\n"]
         }
-        if provider == .vidara {
-            // Vidara serves MPEG-TS segments behind `.woff`/`.woff2` aliases. `extension_picky 0`
-            // is required because ffmpeg compares the detected MPEG-TS format against the URL
-            // extension; listing the aliases alone is not enough. Keep both names here so the
-            // allow-list stays explicit if ffmpeg tightens its defaults again.
+        if provider == .vidara || provider == .direct || provider == nil {
+            // Vidara and bare direct HLS links on the same CDN serve MPEG-TS segments behind
+            // `.woff`/`.woff2` aliases. `extension_picky 0` is required because ffmpeg compares
+            // the detected MPEG-TS format against the URL extension; listing the aliases alone
+            // is not enough. Keep both names here so the allow-list stays explicit if ffmpeg
+            // tightens its defaults again.
             arguments += [
                 "-allowed_segment_extensions",
                 "3gp,aac,avi,ac3,eac3,flac,mkv,m3u8,m4a,m4s,m4v,mpg,mov,mp2,mp3,mp4,mpeg,mpegts,ogg,ogv,oga,ts,vob,vtt,wav,webvtt,cmfv,cmfa,ec3,fmp4,html,woff,woff2",

@@ -96,10 +96,16 @@ public struct StaticProviderResolver: Sendable {
     public func resolve(url: URL, trustedProvider: ProviderKind? = nil) async throws -> ProviderResolution {
         guard URLSafetyPolicy.isAllowed(url) else { throw ProviderResolverError.invalidURL }
         if isDirectMedia(url) {
+            let isHLS = url.pathExtension.lowercased() == "m3u8"
             return ProviderResolution(
                 sourcePageURL: url,
                 provider: .direct,
-                qualities: [ResolvedQuality(label: "Video", url: url, resolutionMethod: "Direct media URL")],
+                qualities: [ResolvedQuality(
+                    label: isHLS ? "stream" : "Video",
+                    url: url,
+                    resolutionMethod: "Direct media URL",
+                    mediaKind: isHLS ? .hls : .direct
+                )],
                 trace: ["Accepted direct media URL."]
             )
         }
