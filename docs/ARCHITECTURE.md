@@ -44,6 +44,20 @@ Every eligible AllPornStream candidate is attempted with bounded concurrency. Fa
 
 The resolver rejects private/local source URLs. A Cloudflare response is returned as `verificationRequired`; it never silently retries or pretends static resolution succeeded.
 
+### Inside `LustreAgent`
+
+| Module | Responsibility |
+| --- | --- |
+| `AgentService` | Public operations, scheduling and transfer slots. |
+| `DownloadJobRunner` | One job from source page to finished file: resolve, choose a quality, pick a route (folder, cloud staging, WebDAV stream, or prepare and upload), complete. |
+| `JobStore` (`LustreCore`) | Durable jobs and run ownership. `begin` starts a run; `update(run)` changes the job in one step and returns `nil` once the run was paused, cancelled, removed or replaced. Progress therefore cannot undo a user action. |
+| `DirectMediaTransfer` | The only entry point for direct media. Chooses parallel ranges or a single stream. |
+| `PartialDownload` | Saved bytes of an unfinished download and the record of completed ranges. |
+| `HLSDownload` | Chooses the HLS engines and falls back between them. Cancellation never starts a fallback. |
+| `WebDAVClient` | Upload a file, stream from a source, test write access. |
+| `GoogleDriveClient` | Google Drive through `rclone`. |
+| `CommandLineTool` | The fixed, trusted locations of ffmpeg, yt-dlp and rclone. |
+
 ## Download execution
 
 Creating a job durably acknowledges it as `queued` immediately. The scheduler starts at most one transfer by default and leaves later local or WebDAV jobs queued in creation order until capacity is available. A finishing, failing, paused, or cancelled worker releases its slot and starts the next durable job. The worker changes its job from `queued` to `running`, re-resolves the original source page immediately before transfer, selects the exact preferred label (or first available quality), and sends the resolver's headers with the media request. When the provider supplies a content length, URLSession byte callbacks persist a `0...1` progress fraction for the web panel's two-second polling loop.
@@ -57,6 +71,7 @@ Creating a job durably acknowledges it as `queued` immediately. The scheduler st
 - Downloads accept only video, audio, or `application/octet-stream` response types, reject non-2xx responses and undersized payloads, and never finalize typical error documents as media.
 - URLSession writes to a temporary location; Lustre moves it to a `.part` file and atomically renames that to the final sanitized filename after validation.
 - Pause/cancel cancels the active transfer. Resume/retry queues a fresh resolution, never an expired CDN URL.
+- Resuming a parallel-range download to a local folder fetches only the missing ranges. The partial and its `media.meta.json` record live in `Partials/<job-id>/`. They are reused only when the size and the ETag or Last-Modified value still match and the record is within `downloadResumeTTLHours`; otherwise the download restarts. The agent removes expired partials at startup. Single-stream servers, HLS, yt-dlp and staged uploads restart from the beginning.
 - Force Start applies only to an explicitly selected queued job. It may run beside occupied ordinary capacity without changing the scheduler's global one-transfer default or starting unrelated queued jobs.
 - A `webdav:<profile-id>` destination re-resolves the source exactly like a local job, retrieves the profile password from Keychain, and uploads to the configured remote folder. Jobs and SQLite store only the profile identifier, never the password.
 - Known-length compatible media streams through the local agent directly to a WebDAV `PUT` without retaining a complete local media file. Unknown-length and range-sensitive sources use safe temporary local staging, followed by upload and cleanup.
@@ -68,6 +83,7 @@ Creating a job durably acknowledges it as `queued` immediately. The scheduler st
 ## Local security and state
 
 - The API listener is bound to `127.0.0.1` only.
+- Requests are limited to 64 KB of headers and an 8 MB body. Invalid lengths receive `400` and oversized requests `413`, before authentication.
 - All `/v1` routes require a bearer token stored in the login Keychain under `com.pmvdl.lustre-agent`.
 - Agent data is stored in `~/Library/Application Support/LustreStudioAgent/`: `jobs.sqlite3` is durable job state, `endpoint.json` records the fixed port `63406`, and `remote-destinations.json` holds non-secret WebDAV profile settings. WebDAV passwords and the API token are stored in the login Keychain. Resolved signed media URLs are never persisted.
 - WebDAV TLS validation uses macOS defaults. A user may explicitly enable an invalid-certificate exception for one saved profile; the exception is limited to that profile's configured host. Redirected and unrelated hosts retain default validation.
@@ -141,7 +157,7 @@ AllPornStream browser verification is entirely local and Chrome-assisted. An exa
 
 `lustre-browser-bridge` implements Chrome's native-endian 32-bit length-prefixed JSON protocol with a smaller 256 KiB internal cap. It connects to a mode-0600 Unix socket beneath the agent Application Support directory. The agent checks the peer UID and revalidates the pending request ID, five-minute age, expected page/search URL, exact source host, HTTPS assets, field/count/uniqueness bounds, and final Cloud acknowledgement size. Replays, unknown requests, foreign hosts, invalid metadata, and oversized messages are rejected. The extension reads AllPornStream's per-card `data-images` JSON as the authoritative ordered frame list, canonicalizes provider image-proxy URLs before deduplication, and uses mounted thumbnail media only as a fallback.
 
-The Cloud command remains the existing `feed_page` contract. The agent owns one deduplicated capture task per running AllPornStream command, so re-delivery cannot open another tab and the WebSocket heartbeat actor stays responsive while the user verifies. Accepted local completion injects a local-only availability wake into the single-reader mailbox and causes an immediate ordinary heartbeat. Feed acknowledgements may consume at most 118,000 bytes inside the existing 131,072-byte heartbeat ceiling; optional preview depth is reduced without dropping cards when necessary. The 30-second remote wake fallback and all queue-provenance checks remain unchanged.
+The Cloud command remains the existing `feed_page` contract. The agent owns one deduplicated capture task per running AllPornStream command, so re-delivery cannot open another tab and the WebSocket heartbeat actor stays responsive while the user verifies. Accepted local completion injects a local-only availability wake into the single-reader mailbox and causes an immediate ordinary heartbeat. Feed acknowledgements may consume at most 118,000 bytes inside the existing 131,072-byte heartbeat ceiling; optional preview depth is reduced without dropping cards when necessary. The 30-second remote wake fallback and all queue-provenance checks remain unchanged. The folder chooser, WebDAV password prompt and PornHub sign-in commands use the same background path, so heartbeats continue while a dialog is open and a remote sign-in cancellation can arrive.
 
 Cloud Feed is compiled into the dashboard but hidden unless `LUSTRE_CLOUD_FEED_ENABLED` is exactly `true`. The acceptance route adds a second exact Clerk-subject and kill-switch gate and otherwise returns `404`. Metadata requests are canonicalized, coalesced, and sequence-protected. Destination listing requires its own exact feature flag and a recent safe agent snapshot. Individual-card queueing requires `LUSTRE_CLOUD_FEED_QUEUE_ENABLED=true`, a negotiated `feed-queue-v1` agent, a recent completed Feed result from the same account/device containing the exact item/site/source URL, and a recent destination result from that same account/device containing the selected destination. Batch selection is not part of the Cloud queue contract.
 
@@ -179,7 +195,7 @@ Feed search is an agent-owned extension of the structured feed contract rather t
 4. Enable public Cloud Feed only after the remaining product-flow checks are accepted and the kill switch is proven.
 5. Add server-backed pagination as job histories grow.
 6. Make the current single-transfer scheduler limit configurable and add per-destination limits.
-7. Add resumable `.part` transfers and bounded automatic re-resolution for expired media responses.
+7. Extend resume beyond parallel-range downloads, and add bounded automatic re-resolution for expired media responses.
 8. Extend the assisted-resolution handoff to the remaining yt-dlp progressive providers (resolve-only, then range-download) one provider at a time, keeping yt-dlp as the fallback for fragmented/DASH formats. The per-host governor and adaptive HLS concurrency that make this safe are already in place.
 
 ## Validation

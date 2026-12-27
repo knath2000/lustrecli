@@ -427,11 +427,7 @@ public actor AgentService {
     }
 
     public func selectDownloadFolder() async throws -> String {
-        let picker = folderPicker
-        // The picker blocks until the user answers, so it needs a thread outside the shared pool.
-        let selected = try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async { continuation.resume(with: Result { try picker() }) }
-        }
+        let selected = try await UserPrompt.waiting(for: folderPicker)
         let normalized = try await normalizedDestination(selected)
         try downloadFolder.select(normalized)
         return normalized

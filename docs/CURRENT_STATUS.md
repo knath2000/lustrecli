@@ -1,6 +1,6 @@
 # Current implementation status
 
-Last updated: 2026-12-13
+Last updated: 2026-12-26
 
 This document records the accepted behavior in the current `main` working tree, including the pieces that are intentionally still incomplete. `ARCHITECTURE.md` remains the component-level design reference; `SESSION_LOG.md` records the delivery chronology.
 
@@ -114,7 +114,7 @@ This document records the accepted behavior in the current `main` working tree, 
 - `StreamingProcessRunner` uses fixed 16 KiB independent Darwin read loops rather than raw `AsyncStream<Data>` buffering. **Both** streams are incrementally decoded: stdout carries yt-dlp's `--progress-template` records into the bounded channel, while stderr is parsed for progress records and retained as bounded diagnostics. One separate consumer invokes callbacks serially. Success waits for child exit, both EOFs, final decoder processing, channel drain, and callback completion; child exit is awaited without blocking a cooperative-pool thread (`isRunning` polling, not `Process.waitUntilExit()`). Timeout, caller cancellation, decoder/channel failure, and launch failure use static errors and lifecycle cleanup/reaping.
 - `PornHubYtDlp` now delegates process execution to that runner. Its materialization command adds `--newline`, `--progress`, and one strict `--progress-template` for `LUSTRE_PROGRESS:v1`'s ten tab-separated fields. **yt-dlp emits that template on stdout**, so progress is parsed from stdout rather than stderr (`yt-dlp --progress-to-stderr` is not used). The component is the fixed safe `media` class. Parsed samples flow through the existing `DownloadProgress` callback; valid protocol records are excluded from diagnostics. Generic yt-dlp materialization does not pass the template yet, so it still reports phase-only telemetry.
 - Cookie-file handling remains private: each authenticated invocation receives an exclusive mode-0600 Netscape file, and its path/value never enter API output, durable jobs, logs, or diagnostics. Fake local executables cover command construction and lifecycle behavior. A real staged PornHub transfer subsequently confirmed materialization telemetry, title/viewkey output naming, and live WebDAV upload telemetry without exposing session data.
-- `AgentService` initializes local and staged yt-dlp work as `.materializing`, persists phase-aware samples without suppressing phase/total/counter-reset transitions, rejects stale materializing/post-processing callbacks after `.uploading`, and clears stale speed/ETA on phase completion or upload entry. Repeated comparable samples retain the bounded 512 KiB/0.5 second durability cadence.
+- `DownloadJobRunner` starts local and staged yt-dlp work as `.materializing`, persists phase-aware samples without suppressing phase/total/counter-reset transitions, rejects stale materializing/post-processing callbacks after `.uploading`, and clears stale speed/ETA on phase completion or upload entry. Repeated comparable samples retain the bounded 512 KiB/0.5 second durability cadence.
 - WebDAV file and direct-stream PUT paths emit `.uploading` telemetry from `URLSessionTaskDelegate.didSendBodyData`. A lock-protected coalescing reporter retains at most one latest sample and has at most one delivery task; it flushes a final exact sample only after an accepted 2xx response and stops/joins on cancellation or failure. Direct streamed PUTs use URLSession telemetry rather than competing source-read counters. TLS, redirect, authentication, and response-validation policy are unchanged.
 - The Lustre Cloud frontend has one shared job contract and one phase-aware display model. Dashboard cards, the Downloads ledger, and the inspector show phase labels, determinate or indeterminate progress, exact/estimated/unknown totals, bytes, supplied speed, and supplied ETA without aggregate phase weighting or invented values. Static/terminal jobs do not animate; reduced-motion users receive a stable indeterminate segment.
 
@@ -202,7 +202,7 @@ Real-account/manual checks that cannot be replaced by fixtures:
 - `AgentConfiguration` gained `downloadMaxConnectionsPerHost` (`0` = unlimited, clamped `0...64`) and `hlsAdaptiveConcurrencyEnabled` (default `true`). Decoding is field-by-field via `decodeIfPresent`, so an existing `agent_config.json` predating the new keys keeps its `downloadParallelRangeEnabled` value instead of resetting to defaults.
 - `AdaptiveConcurrencyController` bounds URLSession HLS segment workers and permanently drops to one worker on the first `429`/`403`; surplus workers retire and one keeps draining. `403` is retryable only for segment fetches.
 - `HostConnectionGovernor` enforces the per-host connection cap across concurrent jobs. The range downloader holds a slot per chunk; HLS holds a slot only around the segment network fetch.
-- `ProviderCDNRegistry` records `rangeSupport`/`observedBytesPerSecond` per host through `observeRangeSupport`; `ParallelRangeDownloader` reports each probe via `onRangeProbe`, which `AgentService` forwards to the registry. A later discovery observation never clears a recorded range result.
+- `ProviderCDNRegistry` records `rangeSupport`/`observedBytesPerSecond` per host through `observeRangeSupport`; `ParallelRangeDownloader` reports each probe via `onRangeProbe`, which `DownloadJobRunner` forwards to the registry. A later discovery observation never clears a recorded range result.
 - `swift build` passes. New `AdaptiveConcurrencyControllerTests` (4) and `HostConnectionGovernorTests` (4) pass; `AgentConfigurationTests` gained a legacy-config regression guard and clamp coverage; `ProviderCDNRegistryTests` gained range-support recording/persistence coverage.
 - Extending chunking to another resolver is an assisted-resolution change, not a download-engine change: resolve the media URL, hand the Agent `{ mediaURL, headers, mediaKind }`, and keep yt-dlp as the fallback for fragmented/DASH. Enable per provider behind the allow-list.
 
@@ -215,3 +215,16 @@ Real-account/manual checks that cannot be replaced by fixtures:
 - Vidara and PMVHaven can opt into the URLSession HLS path, but both flags default off pending live A/B; ffmpeg remains the fallback.
 - The app-side progressive handoff is implemented in `pmvhavendownloader`: a deferred yt-dlp quality that resolves to one progressive HTTPS file is handed to the Agent as an assisted `.direct` resolution. `+` selectors, manifests, and non-PornHub sources for the PornHub provider are rejected.
 - Targeted verification passed 70 tests plus debug/release builds. The full suite still hangs in the pre-existing PornHub helper-process test; it is unrelated to these changes.
+
+## Download reliability refactor (2026-12-26, not yet released)
+
+On branch `refactor/download-runs`. HTTP and Cloud payloads are unchanged, apart from `413` for oversized loopback requests. The installed runtime does not include this work.
+
+- Job changes are atomic and belong to a run, so progress can no longer undo a pause or cancel, and startup recovery cannot requeue a running job.
+- Pause and resume continue parallel-range downloads from their completed ranges. Final sizes and returned ranges are checked. Weak ETags are no longer sent in `If-Range`.
+- Cancelling an HLS job no longer starts the fallback engine, and permanent HTTP errors such as 404 are not retried.
+- WebDAV streaming no longer blocks Swift's shared threads, and it stops when cancelled.
+- The loopback server rejects invalid and oversized requests instead of crashing, and survives a listener failure after startup.
+- `rclone` output is read while it runs, so large folder listings no longer stall.
+- `LUSTRE_TEST_SKIP_SAFETY` no longer exists. URL safety checks cannot be turned off through the environment.
+- Not verified: live providers, a real WebDAV server and Google Drive.

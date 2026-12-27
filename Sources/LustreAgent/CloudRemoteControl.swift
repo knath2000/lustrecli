@@ -171,10 +171,8 @@ struct CloudHomeReadiness: Codable, Equatable {
     let browserBridge: Bool
 
     static func current(fileManager: FileManager = .default) -> CloudHomeReadiness {
-        let ytDlp = ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp", "/opt/local/bin/yt-dlp"]
-            .contains(where: fileManager.isExecutableFile(atPath:))
-        let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
-            .contains(where: fileManager.isExecutableFile(atPath:))
+        let ytDlp = CommandLineTool.ytDlp.locate() != nil
+        let ffmpeg = CommandLineTool.ffmpeg.locate() != nil
         let applicationSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let nativeHosts = [
             applicationSupport.appending(path: "Google/Chrome/NativeMessagingHosts/\(BrowserCaptureConstants.nativeHostName).json"),
@@ -381,14 +379,14 @@ actor CloudRemoteControl {
     private let service: AgentService
     private var acknowledgements: [CloudRemoteCommandAck] = []
     private var completed: [UUID: CloudRemoteCommandAck]
-    private var inFlightFeedCommands: [UUID: Task<Void, Never>] = [:]
-    private var inFlightHomeCommands: [UUID: Task<Void, Never>] = [:]
+    private var inFlight: Set<UUID> = []
     private var completionHandler: (@Sendable () async -> Void)?
     private let libraryStore = CloudLibraryStore()
-    private let receiptsURL = AgentPaths.applicationSupport.appending(path: "cloud-command-receipts.json")
+    private let receiptsURL: URL
 
-    init(service: AgentService) {
+    init(service: AgentService, receiptsURL: URL = AgentPaths.applicationSupport.appending(path: "cloud-command-receipts.json")) {
         self.service = service
+        self.receiptsURL = receiptsURL
         if let receipts = try? JSONDecoder.cloud.decode([CloudRemoteCommandAck].self, from: Data(contentsOf: receiptsURL)) {
             completed = Dictionary(uniqueKeysWithValues: receipts.map { ($0.id, $0) })
         } else if let ids = try? JSONDecoder.cloud.decode([UUID].self, from: Data(contentsOf: receiptsURL)) {
@@ -444,14 +442,9 @@ actor CloudRemoteControl {
                 )
                 return true
             }
-            if inFlightHomeCommands[command.id] != nil { return false }
-            let service = self.service
-            inFlightHomeCommands[command.id] = Task { [weak self] in
-                let items = await Self.previewItems(service: service, urls: urls)
-                let acknowledgement = Self.boundedHomePreviewAcknowledgement(id: command.id, items: items)
-                await self?.completeAsync(commandID: command.id, acknowledgement: acknowledgement)
+            return runInBackground(command) { service in
+                Self.boundedHomePreviewAcknowledgement(id: command.id, items: await Self.previewItems(service: service, urls: urls))
             }
-            return false
         }
         if command.kind == "feed_resolve" {
             guard command.payload.deliveryProtocol == "gateway-v1",
@@ -464,23 +457,17 @@ actor CloudRemoteControl {
                 complete(commandID: command.id, acknowledgement: CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: "invalid_request"))
                 return true
             }
-            if inFlightHomeCommands[command.id] != nil { return false }
-            let service = self.service
-            inFlightHomeCommands[command.id] = Task { [weak self] in
-                let acknowledgement: CloudRemoteCommandAck
+            return runInBackground(command) { service in
                 do {
                     let extraction = try await service.extract(url: url)
-                    if let playback = CloudPlaybackResolution(result: extraction) {
-                        acknowledgement = Self.boundedPlaybackAcknowledgement(id: command.id, playback: playback)
-                    } else {
-                        acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: "provider_changed")
+                    guard let playback = CloudPlaybackResolution(result: extraction) else {
+                        return CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: "provider_changed")
                     }
+                    return Self.boundedPlaybackAcknowledgement(id: command.id, playback: playback)
                 } catch {
-                    acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: error is URLError ? "provider_unreachable" : "provider_changed")
+                    return CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: error is URLError ? "provider_unreachable" : "provider_changed")
                 }
-                await self?.completeAsync(commandID: command.id, acknowledgement: acknowledgement)
             }
-            return false
         }
         if command.kind == "feed_page", command.payload.siteID == FeedSiteID.allPornStream.rawValue {
             guard let page = command.payload.page, page > 0 else {
@@ -488,19 +475,48 @@ actor CloudRemoteControl {
                 complete(commandID: command.id, acknowledgement: acknowledgement)
                 return true
             }
-            if inFlightFeedCommands[command.id] != nil { return false }
-            let service = self.service
-            inFlightFeedCommands[command.id] = Task { [weak self] in
-                let acknowledgement: CloudRemoteCommandAck
+            return runInBackground(command) { service in
                 do {
-                    let result = try await service.feedPage(site: .allPornStream, query: command.payload.query, page: page)
-                    acknowledgement = Self.boundedFeedPageAcknowledgement(id: command.id, page: result)
+                    return Self.boundedFeedPageAcknowledgement(id: command.id, page: try await service.feedPage(site: .allPornStream, query: command.payload.query, page: page))
                 } catch {
-                    acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: Self.feedFailureCode(error))
+                    return CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: Self.feedFailureCode(error))
                 }
-                await self?.completeAsync(commandID: command.id, acknowledgement: acknowledgement)
             }
-            return false
+        }
+        if command.kind == "local_folder_choose", command.payload.deliveryProtocol == "gateway-v1" {
+            return runInBackground(command) { service in
+                do {
+                    _ = try await service.selectDownloadFolder()
+                    return CloudRemoteCommandAck(id: command.id, status: "completed", jobID: nil, result: CloudRemoteResult(kind: "local_download_folder", sites: nil, page: nil, destinations: nil, localDownloadFolder: await service.localDownloadFolderStatus()))
+                } catch {
+                    return CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: "cancelled")
+                }
+            }
+        }
+        if command.kind == "pornhub_auth_login", command.payload.deliveryProtocol == "gateway-v1" {
+            return runInBackground(command) { service in
+                do {
+                    return Self.pornHubAuthAcknowledgement(id: command.id, status: try await service.signInWithPornHub())
+                } catch {
+                    return CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: Self.pornHubAuthFailureCode(error))
+                }
+            }
+        }
+        if command.kind == "webdav_add",
+           let name = command.payload.name, let baseURL = command.payload.baseURL,
+           let username = command.payload.username, let remotePath = command.payload.remotePath {
+            let allowInvalidCertificate = command.payload.allowInvalidCertificate == "true"
+            return runInBackground(command) { service in
+                do {
+                    guard let password = try await UserPrompt.waiting(for: {
+                        try UserPrompt.ask("text returned of (display dialog \"Enter the WebDAV password\" default answer \"\" with hidden answer)")
+                    }) else { throw RemoteDestinationError.missingCredentials }
+                    _ = try await service.saveWebDAVDestination(WebDAVDestinationRequest(name: name, baseURL: baseURL, username: username, password: password, remotePath: remotePath, allowInvalidCertificate: allowInvalidCertificate))
+                    return CloudRemoteCommandAck(id: command.id, status: "completed", jobID: nil, result: nil)
+                } catch {
+                    return CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil)
+                }
+            }
         }
         let acknowledgement: CloudRemoteCommandAck
         switch command.kind {
@@ -610,14 +626,6 @@ actor CloudRemoteControl {
         case "local_folder_status":
             guard command.payload.deliveryProtocol == "gateway-v1" else { acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: "invalid_request"); break }
             acknowledgement = CloudRemoteCommandAck(id: command.id, status: "completed", jobID: nil, result: CloudRemoteResult(kind: "local_download_folder", sites: nil, page: nil, destinations: nil, localDownloadFolder: await service.localDownloadFolderStatus()))
-        case "local_folder_choose":
-            guard command.payload.deliveryProtocol == "gateway-v1" else { acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: "invalid_request"); break }
-            do {
-                _ = try await service.selectDownloadFolder()
-                acknowledgement = CloudRemoteCommandAck(id: command.id, status: "completed", jobID: nil, result: CloudRemoteResult(kind: "local_download_folder", sites: nil, page: nil, destinations: nil, localDownloadFolder: await service.localDownloadFolderStatus()))
-            } catch {
-                acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: "cancelled")
-            }
         case "local_folder_reset":
             guard command.payload.deliveryProtocol == "gateway-v1" else { acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: "invalid_request"); break }
             do {
@@ -670,10 +678,6 @@ actor CloudRemoteControl {
         case "pornhub_auth_status":
             guard command.payload.deliveryProtocol == "gateway-v1" else { acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: "invalid_request"); break }
             acknowledgement = Self.pornHubAuthAcknowledgement(id: command.id, status: await service.pornHubAuthStatus())
-        case "pornhub_auth_login":
-            guard command.payload.deliveryProtocol == "gateway-v1" else { acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: "invalid_request"); break }
-            do { acknowledgement = Self.pornHubAuthAcknowledgement(id: command.id, status: try await service.signInWithPornHub()) }
-            catch { acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: Self.pornHubAuthFailureCode(error)) }
         case "pornhub_auth_cancel":
             guard command.payload.deliveryProtocol == "gateway-v1" else { acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: "invalid_request"); break }
             acknowledgement = Self.pornHubAuthAcknowledgement(id: command.id, status: await service.cancelPornHubSignIn())
@@ -681,10 +685,9 @@ actor CloudRemoteControl {
             guard command.payload.deliveryProtocol == "gateway-v1" else { acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: "invalid_request"); break }
             do { acknowledgement = Self.pornHubAuthAcknowledgement(id: command.id, status: try await service.signOutOfPornHub()) }
             catch { acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: Self.pornHubAuthFailureCode(error)) }
-        case "webdav_add":
-            guard let name = command.payload.name, let baseURL = command.payload.baseURL, let username = command.payload.username, let remotePath = command.payload.remotePath, let password = try? Self.promptForWebDAVPassword(name: name) else { acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil); break }
-            do { _ = try await service.saveWebDAVDestination(WebDAVDestinationRequest(name: name, baseURL: baseURL, username: username, password: password, remotePath: remotePath, allowInvalidCertificate: command.payload.allowInvalidCertificate == "true")); acknowledgement = CloudRemoteCommandAck(id: command.id, status: "completed", jobID: nil, result: nil) }
-            catch { acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil) }
+        case "local_folder_choose", "pornhub_auth_login":
+            // Valid requests for these run in the background, above.
+            acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil, code: "invalid_request")
         default:
             acknowledgement = CloudRemoteCommandAck(id: command.id, status: "failed", jobID: nil, result: nil)
         }
@@ -876,17 +879,20 @@ actor CloudRemoteControl {
         enqueue(acknowledgement)
     }
 
-    private func completeAsync(commandID: UUID, acknowledgement: CloudRemoteCommandAck) async {
-        inFlightFeedCommands[commandID] = nil
-        inFlightHomeCommands[commandID] = nil
-        complete(commandID: commandID, acknowledgement: acknowledgement)
-        await completionHandler?()
+    /// Runs a command that can take minutes or waits for a person. The heartbeat loop goes on
+    /// meanwhile, and repeated deliveries of the same command do not start it again.
+    private func runInBackground(_ command: CloudRemoteCommand, _ work: @escaping @Sendable (AgentService) async -> CloudRemoteCommandAck) -> Bool {
+        guard inFlight.insert(command.id).inserted else { return false }
+        Task { [service, weak self] in
+            let acknowledgement = await work(service)
+            await self?.completeAsync(commandID: command.id, acknowledgement: acknowledgement)
+        }
+        return false
     }
 
-    private static func promptForWebDAVPassword(name _: String) throws -> String {
-        let process = Process(); process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript"); process.arguments = ["-e", "text returned of (display dialog \"Enter the WebDAV password\" default answer \"\" with hidden answer)"]
-        let output = Pipe(); process.standardOutput = output; try process.run(); process.waitUntilExit()
-        guard process.terminationStatus == 0, let password = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !password.isEmpty else { throw RemoteDestinationError.missingCredentials }
-        return password
+    private func completeAsync(commandID: UUID, acknowledgement: CloudRemoteCommandAck) async {
+        inFlight.remove(commandID)
+        complete(commandID: commandID, acknowledgement: acknowledgement)
+        await completionHandler?()
     }
 }

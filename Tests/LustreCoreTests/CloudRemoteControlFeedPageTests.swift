@@ -117,7 +117,7 @@ final class CloudRemoteControlFeedPageTests: XCTestCase {
         let database = FileManager.default.temporaryDirectory.appending(path: "lustre-browser-command-\(UUID().uuidString).sqlite3")
         defer { try? FileManager.default.removeItem(at: database) }
         let service = try AgentService(databaseURL: database, automaticallyStartsDownloads: false, allPornStreamCapture: capture)
-        let control = CloudRemoteControl(service: service)
+        let control = CloudRemoteControl(service: service, receiptsURL: FileManager.default.temporaryDirectory.appending(path: "receipts-\(UUID().uuidString).json"))
         let command = CloudRemoteCommand(
             id: UUID(),
             kind: "feed_page",
@@ -157,7 +157,7 @@ final class CloudRemoteControlFeedPageTests: XCTestCase {
         let database = FileManager.default.temporaryDirectory.appending(path: "lustre-cloud-queue-\(UUID().uuidString).sqlite3")
         defer { try? FileManager.default.removeItem(at: database) }
         let service = try AgentService(databaseURL: database, automaticallyStartsDownloads: false)
-        let control = CloudRemoteControl(service: service)
+        let control = CloudRemoteControl(service: service, receiptsURL: FileManager.default.temporaryDirectory.appending(path: "receipts-\(UUID().uuidString).json"))
         let id = UUID()
         let command = CloudRemoteCommand(
             id: id,
@@ -197,7 +197,7 @@ final class CloudRemoteControlFeedPageTests: XCTestCase {
             nowMilliseconds: { "0" }
         )
         let service = try AgentService(databaseURL: database, resolver: resolver, automaticallyStartsDownloads: false)
-        let control = CloudRemoteControl(service: service)
+        let control = CloudRemoteControl(service: service, receiptsURL: FileManager.default.temporaryDirectory.appending(path: "receipts-\(UUID().uuidString).json"))
         let job = try await service.createJob(CreateJobRequest(sourcePageURL: URL(string: "https://mixdrop.co/e/example")!))
         _ = try await service.apply(.cancel, to: job.id)
         let command = CloudRemoteCommand(

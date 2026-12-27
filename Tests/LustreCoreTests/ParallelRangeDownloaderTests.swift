@@ -7,7 +7,8 @@ import Testing
 @Suite(.timeLimit(.minutes(1))) struct ParallelRangeDownloaderTests {
     private static let chunk = 1_024 * 1_024
     /// Four chunks of data in which every chunk is different.
-    private let media = Data((0..<4 * chunk).map { UInt8(truncatingIfNeeded: $0 &* 31 ^ $0 >> 13) })
+    private static let sharedMedia = Data((0..<4 * chunk).map { UInt8(truncatingIfNeeded: $0 &* 31 ^ $0 >> 13) })
+    private var media: Data { Self.sharedMedia }
     private let directory = FileManager.default.temporaryDirectory.appending(path: "ranges-\(UUID().uuidString)", directoryHint: .isDirectory)
 
     private func downloader(_ server: LocalHTTPServer, streams: Int = 1, events: TransferEvents = .init()) -> ParallelRangeDownloader {

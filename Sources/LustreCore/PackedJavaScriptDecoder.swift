@@ -83,13 +83,13 @@ public enum PackedJavaScriptDecoder {
         let parts = splitArguments(String(suffix[suffix.index(after: open)..<close]))
         guard parts.count >= 4,
               let payload = stringLiteral(parts[0]),
-              let radix = Int(parts[1].trimmingCharacters(in: .whitespacesAndNewlines)),
+              let radix = Int(parts[1].trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "'\"")))),
               let count = Int(parts[2].trimmingCharacters(in: .whitespacesAndNewlines)),
               radix >= 2, radix <= 62, count >= 0,
               let dictionary = stringLiteral(parts[3]) else {
             return nil
         }
-        return unpack(payload: decodeEscapes(payload), radix: radix, count: count, dictionary: dictionary)
+        return unpack(payload: decodeEscapes(payload), radix: radix, count: count, dictionary: decodeEscapes(dictionary))
     }
 
     private static func splitArguments(_ source: String) -> [String] {
@@ -134,18 +134,29 @@ public enum PackedJavaScriptDecoder {
     }
 
     private static func decodeEscapes(_ source: String) -> String {
-        source
-            .replacingOccurrences(of: "\\n", with: "\n")
-            .replacingOccurrences(of: "\\r", with: "\r")
-            .replacingOccurrences(of: "\\t", with: "\t")
-            .replacingOccurrences(of: "\\'", with: "'")
-            .replacingOccurrences(of: "\\\"", with: "\"")
-            .replacingOccurrences(of: "\\\\", with: "\\")
+        var result = ""
+        var escaped = false
+        for character in source {
+            if escaped {
+                switch character {
+                case "n": result.append("\n")
+                case "r": result.append("\r")
+                case "t": result.append("\t")
+                default: result.append(character)
+                }
+                escaped = false
+            } else if character == "\\" {
+                escaped = true
+            } else {
+                result.append(character)
+            }
+        }
+        return result
     }
 
     private static func unpack(payload: String, radix: Int, count: Int, dictionary: String) -> String {
         let words = dictionary.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-        let pattern = "[0-9A-Za-z]+"
+        let pattern = "[0-9A-Za-z_]+"
         guard let expression = try? NSRegularExpression(pattern: pattern) else { return payload }
         var output = payload
         let matches = expression.matches(in: output, range: NSRange(output.startIndex..., in: output))

@@ -59,20 +59,12 @@ public enum PornHubYtDlpError: Error, LocalizedError, Equatable {
 
 public enum PornHubYtDlp {
     public static let maximumMetadataBytes = 8 * 1024 * 1024
-    public static let allowedExecutables = [
-        "/opt/homebrew/bin/yt-dlp",
-        "/usr/local/bin/yt-dlp",
-        "/opt/local/bin/yt-dlp"
-    ]
-
     public static func executableIsAllowed(_ url: URL) -> Bool {
-        allowedExecutables.contains(url.standardizedFileURL.path)
+        CommandLineTool.ytDlp.allowedPaths.contains(url.standardizedFileURL.path)
     }
 
     public static func installedExecutable() -> URL? {
-        allowedExecutables.lazy.map(URL.init(fileURLWithPath:)).first {
-            FileManager.default.isExecutableFile(atPath: $0.path)
-        }
+        CommandLineTool.ytDlp.locate()
     }
 
     public static func metadataArguments(source: URL, cookieFile: URL? = nil) throws -> [String] {

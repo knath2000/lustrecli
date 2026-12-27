@@ -165,11 +165,8 @@ enum FFmpegHLSMaterializer {
     }
 
     static func ffmpegExecutable() throws -> URL {
-        for path in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
-        where FileManager.default.isExecutableFile(atPath: path) {
-            return URL(fileURLWithPath: path)
-        }
-        throw HLSMaterializationError.ffmpegMissing
+        guard let executable = CommandLineTool.ffmpeg.locate() else { throw HLSMaterializationError.ffmpegMissing }
+        return executable
     }
 
     private static func playlistDuration(for quality: ResolvedQuality) async -> TimeInterval? {

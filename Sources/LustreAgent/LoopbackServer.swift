@@ -1,6 +1,7 @@
 import Foundation
 import LustreCore
 import Network
+import os
 
 public final class LoopbackServer: @unchecked Sendable {
     private let listener: NWListener
@@ -11,9 +12,9 @@ public final class LoopbackServer: @unchecked Sendable {
     private let decoder = JSONDecoder()
     private var selfRetain: LoopbackServer?
 
-    public init(service: AgentService, token: String, collections: CloudCollectionStore? = nil) throws {
+    public init(service: AgentService, token: String, collections: CloudCollectionStore? = nil, port: UInt16 = AgentPaths.loopbackPort) throws {
         let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: AgentPaths.loopbackPort)!)
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port) ?? .any)
         self.listener = try NWListener(using: parameters)
         self.service = service
         self.token = token
@@ -24,14 +25,26 @@ public final class LoopbackServer: @unchecked Sendable {
         selfRetain = self
         do {
             return try await withCheckedThrowingContinuation { continuation in
+                // The listener can report a failure long after it became ready, but a continuation
+                // may only be resumed once.
+                let pending = OSAllocatedUnfairLock<CheckedContinuation<UInt16, any Error>?>(initialState: continuation)
+                @Sendable func finish(_ result: Result<UInt16, any Error>) {
+                    let waiting = pending.withLock { waiting in
+                        defer { waiting = nil }
+                        return waiting
+                    }
+                    if let waiting {
+                        waiting.resume(with: result)
+                    } else if case .failure(let error) = result, !(error is CancellationError) {
+                        fputs("Lustre Agent loopback listener stopped: \(error.localizedDescription)\n", stderr)
+                    }
+                }
                 listener.stateUpdateHandler = { [weak self] state in
                     switch state {
-                    case .ready:
-                        continuation.resume(returning: self?.listener.port?.rawValue ?? 0)
-                    case .failed(let error):
-                        continuation.resume(throwing: error)
-                    default:
-                        break
+                    case .ready: finish(.success(self?.listener.port?.rawValue ?? 0))
+                    case .failed(let error): finish(.failure(error))
+                    case .cancelled: finish(.failure(CancellationError()))
+                    default: break
                     }
                 }
                 listener.newConnectionHandler = { [weak self] connection in
@@ -321,11 +334,49 @@ private struct FolderSelection: Encodable {
     let path: String
 }
 
-private struct HTTPRequest {
+struct HTTPRequest {
+    static let maximumHeaderBytes = 64 * 1_024
+    static let maximumBodyBytes = 8 * 1_024 * 1_024
+
     let method: String
     let path: String
     let headers: [String: String]
     let body: Data
+
+    enum Parsed {
+        case incomplete
+        case complete(HTTPRequest)
+        case rejected(status: Int, reason: String)
+    }
+
+    /// Reads one request from the bytes received so far. This runs before the caller is
+    /// authenticated, so nothing in `buffer` can be trusted, including its declared length.
+    static func parse(_ buffer: Data) -> Parsed {
+        let tooLarge = Parsed.rejected(status: 413, reason: "Request too large.")
+        let malformed = Parsed.rejected(status: 400, reason: "Malformed request.")
+        guard let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) else {
+            return buffer.count > maximumHeaderBytes ? tooLarge : .incomplete
+        }
+        let header = buffer[..<headerEnd.lowerBound]
+        guard header.count <= maximumHeaderBytes else { return tooLarge }
+        guard let lines = String(data: header, encoding: .utf8)?.components(separatedBy: "\r\n") else { return malformed }
+        let requestLine = lines[0].split(separator: " ")
+        guard requestLine.count >= 2 else { return malformed }
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            let pair = line.split(separator: ":", maxSplits: 1)
+            if pair.count == 2 { headers[pair[0].lowercased()] = pair[1].trimmingCharacters(in: .whitespaces) }
+        }
+        var length = 0
+        if let declared = headers["content-length"] {
+            guard !declared.isEmpty, declared.utf8.allSatisfy({ (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }) else { return malformed }
+            guard let value = Int(declared), value <= maximumBodyBytes else { return tooLarge }
+            length = value
+        }
+        let body = buffer[headerEnd.upperBound...]
+        guard body.count >= length else { return .incomplete }
+        return .complete(HTTPRequest(method: String(requestLine[0]), path: String(requestLine[1]), headers: headers, body: Data(body.prefix(length))))
+    }
 }
 
 private struct HTTPResponse {
@@ -363,46 +414,23 @@ private final class HTTPConnection: @unchecked Sendable {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 1_048_576) { [weak self] data, _, complete, error in
             guard let self else { return }
             if let data { self.buffer.append(data) }
-            if let request = self.parseRequest() {
+            switch HTTPRequest.parse(self.buffer) {
+            case .complete(let request):
                 Task {
                     self.send(await self.handler(request))
                 }
-            } else if complete || error != nil {
+            case .rejected(let status, let reason):
+                self.send(.text(status: status, reason))
+            case .incomplete where complete || error != nil:
                 self.send(.text(status: 400, "Malformed request."))
-            } else {
+            case .incomplete:
                 self.receive()
             }
         }
     }
 
-    private func parseRequest() -> HTTPRequest? {
-        let separator = Data("\r\n\r\n".utf8)
-        guard let headerRange = buffer.range(of: separator) else { return nil }
-        guard let header = String(data: buffer[..<headerRange.lowerBound], encoding: .utf8) else { return nil }
-        let lines = header.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
-        let requestParts = requestLine.split(separator: " ")
-        guard requestParts.count >= 2 else { return nil }
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            let pair = line.split(separator: ":", maxSplits: 1)
-            if pair.count == 2 {
-                headers[String(pair[0]).lowercased()] = String(pair[1]).trimmingCharacters(in: .whitespaces)
-            }
-        }
-        let contentLength = Int(headers["content-length"] ?? "0") ?? 0
-        let bodyStart = headerRange.upperBound
-        guard buffer.count >= bodyStart + contentLength else { return nil }
-        return HTTPRequest(
-            method: String(requestParts[0]),
-            path: String(requestParts[1]),
-            headers: headers,
-            body: buffer.subdata(in: bodyStart..<(bodyStart + contentLength))
-        )
-    }
-
     private func send(_ response: HTTPResponse) {
-        let reason = [200: "OK", 201: "Created", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 409: "Conflict", 500: "Internal Server Error", 503: "Service Unavailable"][response.status] ?? "OK"
+        let reason = [200: "OK", 201: "Created", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 409: "Conflict", 413: "Content Too Large", 500: "Internal Server Error", 503: "Service Unavailable"][response.status] ?? "OK"
         var header = "HTTP/1.1 \(response.status) \(reason)\r\nContent-Length: \(response.body.count)\r\nConnection: close\r\n"
         for (name, value) in response.headers { header += "\(name): \(value)\r\n" }
         header += "\r\n"

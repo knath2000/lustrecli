@@ -5,7 +5,8 @@ import os
 import Testing
 
 @Suite(.timeLimit(.minutes(1))) struct WebDAVClientTests {
-    private let media = Data((0..<3_000_000).map { UInt8(truncatingIfNeeded: $0 &* 17) })
+    private static let sharedMedia = Data((0..<3_000_000).map { UInt8(truncatingIfNeeded: $0 &* 17) })
+    private var media: Data { Self.sharedMedia }
 
     private func client(_ server: LocalHTTPServer) -> WebDAVClient {
         WebDAVClient(baseURL: server.url, remotePath: "/Videos/New clips", username: "user", password: "secret", allowInvalidCertificate: false)

@@ -57,16 +57,9 @@ struct LocalDownloadFolder {
 
     /// Asks the user to choose a folder. Blocks until the dialog closes.
     static func promptUser() throws -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", "POSIX path of (choose folder with prompt \"Choose Lustre download folder\")"]
-        let output = Pipe()
-        process.standardOutput = output
-        try process.run()
-        process.waitUntilExit()
-        let path = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard process.terminationStatus == 0, !path.isEmpty else { throw AgentServiceError.folderSelectionCancelled }
+        guard let path = try UserPrompt.ask("POSIX path of (choose folder with prompt \"Choose Lustre download folder\")") else {
+            throw AgentServiceError.folderSelectionCancelled
+        }
         return path
     }
 }

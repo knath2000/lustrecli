@@ -18,6 +18,8 @@ enum GoogleDriveClientError: Error, LocalizedError {
 }
 
 struct GoogleDriveClient: Sendable {
+    var locateRclone: @Sendable () -> URL? = CommandLineTool.rclone.locate
+
     private struct RemoteEntry: Decodable {
         let Name: String
         let Path: String?
@@ -39,7 +41,7 @@ struct GoogleDriveClient: Sendable {
     func configuredDriveRemotes() async throws -> [String] {
         let result = try await run(["config", "dump"], timeout: 10)
         guard result.status == 0,
-              let object = try JSONSerialization.jsonObject(with: Data(result.stdout.utf8)) as? [String: [String: Any]] else {
+              let object = try JSONSerialization.jsonObject(with: result.stdout) as? [String: [String: Any]] else {
             throw GoogleDriveClientError.commandFailed(cleaned(result))
         }
         return object.compactMap { name, configuration in
@@ -51,7 +53,7 @@ struct GoogleDriveClient: Sendable {
         let destination = rclonePath(remoteName: remoteName, path: path)
         let result = try await run(["lsjson", destination, "--dirs-only", "--max-depth", "1", "--no-mimetype", "--no-modtime"], timeout: 30)
         guard result.status == 0 else { throw GoogleDriveClientError.commandFailed(cleaned(result)) }
-        let entries = try JSONDecoder().decode([RemoteEntry].self, from: Data(result.stdout.utf8))
+        let entries = try JSONDecoder().decode([RemoteEntry].self, from: result.stdout)
         let parent = normalizedPath(path)
         return entries.filter(\.IsDir).map {
             let child = $0.Path ?? $0.Name
@@ -80,12 +82,12 @@ struct GoogleDriveClient: Sendable {
             if delay > 0 {
                 try await Task.sleep(for: .seconds(delay))
             }
-            let result = try await runUpload(
+            let result = try await run(
                 ["copyto", file.path, destination, "--transfers", "1", "--fast-list", "--stats", "1s", "--stats-one-line", "--use-json-log", "--log-level", "INFO"],
-                expectedSize: size,
-                timeout: 7_200,
-                onProgress: onProgress
-            )
+                timeout: 7_200
+            ) { line in
+                if let progress = Self.rcloneProgress(line, expectedSize: size) { await onProgress(progress) }
+            }
             if result.status == 0 {
                 await onProgress(DownloadProgress(bytesWritten: size, totalBytes: size, phase: .verifying))
                 let verified = try await verify(destination: destination, expectedSize: size)
@@ -104,7 +106,7 @@ struct GoogleDriveClient: Sendable {
     private func verify(destination: String, expectedSize: Int64) async throws -> Bool {
         let result = try await run(["lsjson", destination, "--stat", "--files-only", "--no-mimetype", "--no-modtime"], timeout: 30)
         guard result.status == 0,
-              let entry = try? JSONDecoder().decode(RemoteEntry.self, from: Data(result.stdout.utf8)),
+              let entry = try? JSONDecoder().decode(RemoteEntry.self, from: result.stdout),
               entry.IsDir == false else { return false }
         return expectedSize > 0 ? entry.Size == expectedSize : (entry.Size ?? 0) > 0
     }
@@ -124,70 +126,15 @@ struct GoogleDriveClient: Sendable {
         return value.contains("quota exceeded") || value.contains("rate limit") || value.contains("rate_limit_exceeded")
     }
 
-    private func cleaned(_ result: (status: Int32, stdout: String, stderr: String)) -> String {
-        let value = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : value
+    private struct Output {
+        let status: Int32
+        let stdout: Data
+        let stderr: Data
     }
 
-    private func runUpload(_ arguments: [String], expectedSize: Int64, timeout: TimeInterval, onProgress: @escaping @Sendable (DownloadProgress) async -> Void) async throws -> (status: Int32, stdout: String, stderr: String) {
-        guard let executable = ["/usr/local/bin/rclone", "/opt/homebrew/bin/rclone"].first(where: FileManager.default.isExecutableFile) else {
-            throw GoogleDriveClientError.rcloneUnavailable
-        }
-        let logURL = FileManager.default.temporaryDirectory.appending(path: "lustre-rclone-\(UUID().uuidString).jsonl")
-        guard FileManager.default.createFile(atPath: logURL.path, contents: nil) else {
-            throw GoogleDriveClientError.commandFailed("Unable to create the rclone progress log.")
-        }
-        let writer = try FileHandle(forWritingTo: logURL)
-        let reader = try FileHandle(forReadingFrom: logURL)
-        defer {
-            writer.closeFile()
-            reader.closeFile()
-            try? FileManager.default.removeItem(at: logURL)
-        }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = writer
-        try process.run()
-
-        var pending = Data()
-        var diagnostics = Data()
-        func consumeAvailable() async {
-            let next = reader.readDataToEndOfFile()
-            guard !next.isEmpty else { return }
-            if diagnostics.count < 65_536 {
-                diagnostics.append(next.prefix(65_536 - diagnostics.count))
-            }
-            pending.append(next)
-            while let newline = pending.firstIndex(of: 10) {
-                let line = pending[..<newline]
-                pending.removeSubrange(...newline)
-                if let progress = Self.rcloneProgress(Data(line), expectedSize: expectedSize) {
-                    await onProgress(progress)
-                }
-            }
-        }
-
-        let deadline = Date().addingTimeInterval(timeout)
-        do {
-            while process.isRunning {
-                if Task.isCancelled { throw CancellationError() }
-                if Date() >= deadline { throw GoogleDriveClientError.commandFailed("rclone timed out.") }
-                await consumeAvailable()
-                try await Task.sleep(for: .milliseconds(250))
-            }
-            process.waitUntilExit()
-            await consumeAvailable()
-        } catch {
-            if process.isRunning {
-                process.terminate()
-                process.waitUntilExit()
-            }
-            throw error
-        }
-        return (process.terminationStatus, "", String(decoding: diagnostics, as: UTF8.self))
+    private func cleaned(_ result: Output) -> String {
+        let value = String(decoding: result.stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? String(decoding: result.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) : value
     }
 
     static func rcloneProgress(_ line: Data, expectedSize: Int64) -> DownloadProgress? {
@@ -205,36 +152,69 @@ struct GoogleDriveClient: Sendable {
         )
     }
 
-    private func run(_ arguments: [String], timeout: TimeInterval) async throws -> (status: Int32, stdout: String, stderr: String) {
-        guard let executable = ["/usr/local/bin/rclone", "/opt/homebrew/bin/rclone"].first(where: FileManager.default.isExecutableFile) else {
-            throw GoogleDriveClientError.rcloneUnavailable
-        }
-        return try await Task.detached {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            let stdout = Pipe()
-            let stderr = Pipe()
-            process.standardOutput = stdout
-            process.standardError = stderr
-            try process.run()
-            let deadline = Date().addingTimeInterval(timeout)
-            while process.isRunning && Date() < deadline {
-                if Task.isCancelled {
-                    process.terminate()
-                    throw CancellationError()
-                }
-                try await Task.sleep(for: .milliseconds(100))
+    /// Runs rclone, reading both outputs while it works so that a full pipe can never stall it.
+    /// Keeps the first 64 KB of its log for error messages.
+    private func run(_ arguments: [String], timeout: TimeInterval, onLogLine: @escaping @Sendable (Data) async -> Void = { _ in }) async throws -> Output {
+        guard let executable = locateRclone() else { throw GoogleDriveClientError.rcloneUnavailable }
+        try Task.checkCancellation()
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        let stdout = Pipe(), stderr = Pipe()
+        process.standardOutput = stdout
+        process.standardError = stderr
+        let outputChunks = stdout.fileHandleForReading.chunks, logChunks = stderr.fileHandleForReading.chunks
+        try process.run()
+
+        async let output = outputChunks.reduce(into: Data()) { $0 += $1 }
+        async let log = {
+            var kept = Data(), pending = Data()
+            for await chunk in logChunks {
+                kept += chunk.prefix(max(0, 65_536 - kept.count))
+                pending += chunk
+                let lines = pending.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false)
+                for line in lines.dropLast() { await onLogLine(Data(line)) }
+                pending = Data(lines.last ?? Data())
             }
-            if process.isRunning {
-                process.terminate()
+            return kept
+        }()
+
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        while process.isRunning {
+            if Task.isCancelled || ContinuousClock.now >= deadline {
+                await stop(process)
+                try Task.checkCancellation()
                 throw GoogleDriveClientError.commandFailed("rclone timed out.")
             }
-            return (
-                process.terminationStatus,
-                String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self),
-                String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            )
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return Output(status: process.terminationStatus, stdout: await output, stderr: await log)
+    }
+
+    /// Ends the process, by force if it has not reacted within two seconds.
+    private func stop(_ process: Process) async {
+        process.terminate()
+        // Not a child task: the caller is usually cancelled, which would cut the grace period short.
+        await Task {
+            for _ in 0..<40 where process.isRunning { try? await Task.sleep(for: .milliseconds(50)) }
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
         }.value
+    }
+}
+
+private extension FileHandle {
+    /// The data written to a pipe, as it arrives, until the writer closes it.
+    var chunks: AsyncStream<Data> {
+        AsyncStream { continuation in
+            readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    continuation.finish()
+                } else {
+                    continuation.yield(data)
+                }
+            }
+        }
     }
 }

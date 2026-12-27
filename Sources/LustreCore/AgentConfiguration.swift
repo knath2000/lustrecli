@@ -94,22 +94,4 @@ public struct AgentConfiguration: Codable, Equatable, Sendable {
         guard let data = try? Data(contentsOf: url) else { return .default }
         return (try? JSONDecoder().decode(AgentConfiguration.self, from: data)) ?? .default
     }
-
-    public func merged(with override: AgentConfiguration?) -> AgentConfiguration {
-        guard let override else { return self }
-        return AgentConfiguration(
-            downloadParallelRangeEnabled: override.downloadParallelRangeEnabled,
-            downloadMaxStreamsPerJob: override.downloadMaxStreamsPerJob,
-            downloadResumeTTLHours: override.downloadResumeTTLHours,
-            downloadBenchEnabled: override.downloadBenchEnabled,
-            downloadMaxConnectionsPerHost: override.downloadMaxConnectionsPerHost,
-            hlsAdaptiveConcurrencyEnabled: override.hlsAdaptiveConcurrencyEnabled,
-            hlsLuluProbeUpEnabled: override.hlsLuluProbeUpEnabled,
-            hlsLuluMaxWorkers: override.hlsLuluMaxWorkers,
-            hlsSegmentWorkers: override.hlsSegmentWorkers,
-            hlsVidaraURLSessionEnabled: override.hlsVidaraURLSessionEnabled,
-            hlsPmvhavenURLSessionEnabled: override.hlsPmvhavenURLSessionEnabled,
-            downloadYtDlpFragments: override.downloadYtDlpFragments
-        )
-    }
 }
