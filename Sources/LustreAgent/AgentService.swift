@@ -1,16 +1,5 @@
 import Foundation
 import LustreCore
-import Security
-
-public struct LocalDownloadFolderStatus: Codable, Equatable, Sendable {
-    public let mode: String
-    public let folderName: String
-
-    public init(mode: String, folderName: String) {
-        self.mode = mode
-        self.folderName = folderName
-    }
-}
 
 public struct JobHistoryPage: Codable, Equatable, Sendable {
     public let jobs: [DownloadJob]
@@ -43,10 +32,6 @@ private extension JobStatus {
     }
 }
 
-private struct LocalDownloadFolderConfiguration: Codable {
-    let path: String
-}
-
 public actor AgentService {
     public typealias Downloader = @Sendable (ProviderResolution, ResolvedQuality, URL) async throws -> URL
     public typealias ProgressDownloader = @Sendable (ProviderResolution, ResolvedQuality, URL, @escaping @Sendable (DownloadProgress) async -> Void) async throws -> URL
@@ -69,34 +54,20 @@ public actor AgentService {
     }
 
     private let jobs: JobStore
-    private let resolver: StaticProviderResolver
-    private var downloadsDirectory: URL
-    private let defaultDownloadsDirectory: URL
-    private let localDownloadConfigurationURL: URL?
+    private let runner: DownloadJobRunner
+    private var downloadFolder: LocalDownloadFolder
     private let automaticallyStartsDownloads: Bool
-    private let progressDownloader: ProgressDownloader?
-    private let remoteDownloader: RemoteProgressDownloader
-    private let hlsMaterializer: HLSMaterializer
-    private let pornHubResolver: PornHubResolver
-    private let genericYtDlpResolver: GenericYtDlpResolver
-    private let ytDlpMaterializer: YtDlpMaterializer
-    private let stagedRemoteUploader: StagedRemoteUploader
     private let remoteDestinationTester: RemoteDestinationTester
     private let destinationProfiles: RemoteDestinationProfileStore
     private let destinationSecrets: RemoteDestinationSecretStore
     private let googleDriveProfiles: GoogleDriveDestinationStore
     private let googleDriveClient: GoogleDriveClient
     private let folderPicker: FolderPicker
+    private let extractor: @Sendable (URL) async throws -> ExtractionResult
     private let feed: FeedService
     private let feedAssetProxy: FeedAssetProxy
     private let pornHubAuth: PornHubAuthService
     private let allPornStreamCapture: AllPornStreamCaptureCoordinator?
-    private let allPornStreamHTML: AllPornStreamHTML?
-    private let directExtractor: DirectExtractor
-    private let providerCDNRegistry: ProviderCDNRegistry
-    private let mediaProbe: MediaProbe
-    private let cloudExtractor: CloudExtractor?
-    private let cloudStagingTransfer: CloudStagingTransfer?
     private var maximumConcurrentDownloads: Int
     private var activeDownloadTasks: [UUID: ActiveDownload] = [:]
 
@@ -129,77 +100,105 @@ public actor AgentService {
         cloudStagingTransfer: CloudStagingTransfer? = nil,
         maximumConcurrentDownloads: Int = 1
     ) throws {
-        self.jobs = try JobStore(databaseURL: databaseURL)
-        self.resolver = resolver
-        self.defaultDownloadsDirectory = downloadsDirectory
-        self.localDownloadConfigurationURL = downloadsDirectory.standardizedFileURL == AgentPaths.downloads.standardizedFileURL ? AgentPaths.localDownloadConfiguration : nil
-        self.downloadsDirectory = Self.savedDownloadDirectory(at: self.localDownloadConfigurationURL) ?? downloadsDirectory
-        self.automaticallyStartsDownloads = automaticallyStartsDownloads
-        if let progressDownloader {
-            self.progressDownloader = progressDownloader
-        } else if let downloader {
-            self.progressDownloader = { resolution, quality, directory, _ in
-                try await downloader(resolution, quality, directory)
-            }
-        } else {
-            self.progressDownloader = nil
-        }
-        self.destinationProfiles = try destinationProfiles ?? RemoteDestinationProfileStore(fileURL: AgentPaths.remoteDestinations)
-        self.googleDriveProfiles = try googleDriveProfiles ?? GoogleDriveDestinationStore(fileURL: AgentPaths.googleDriveDestinations)
-        self.googleDriveClient = GoogleDriveClient()
-        self.destinationSecrets = destinationSecrets
-        self.remoteDownloader = remoteDownloader ?? { resolution, quality, profile, password, onProgress in
-            try await WebDAVClient(profile: profile, password: password).stream(
-                MediaSource(quality), as: FilenamePolicy.remoteFilename(title: resolution.title, mediaURL: quality.url), onProgress: onProgress
-            )
-        }
-        self.hlsMaterializer = hlsMaterializer ?? HLSDownload.materialize
-        self.pornHubAuth = pornHubAuth
-        self.allPornStreamCapture = allPornStreamCapture
-        self.allPornStreamHTML = allPornStreamHTML
-        self.providerCDNRegistry = providerCDNRegistry ?? ProviderCDNRegistry(fileURL: AgentPaths.providerCDNObservations)
-        self.mediaProbe = mediaProbe ?? { quality in
-            quality.mediaKind == .direct ? await MediaSource(quality).isReachable() : false
-        }
-        self.cloudExtractor = cloudExtractor
-        self.cloudStagingTransfer = cloudStagingTransfer
-        self.pornHubResolver = pornHubResolver ?? { source in
+        let jobs = try JobStore(databaseURL: databaseURL)
+        let destinationProfiles = try destinationProfiles ?? RemoteDestinationProfileStore(fileURL: AgentPaths.remoteDestinations)
+        let googleDriveProfiles = try googleDriveProfiles ?? GoogleDriveDestinationStore(fileURL: AgentPaths.googleDriveDestinations)
+        let googleDriveClient = GoogleDriveClient()
+
+        /// Runs yt-dlp for PornHub with the signed-in session, reporting failures that end it.
+        @Sendable func withPornHubCookies<T>(_ body: ([PornHubCookieRecord]) async throws -> T) async throws -> T {
             let cookies = (try? await pornHubAuth.cookiesForYtDlp()) ?? []
-            do { return try await PornHubYtDlp.resolve(source: source, cookies: cookies) }
-            catch let error as PornHubYtDlpError {
+            do {
+                return try await body(cookies)
+            } catch let error as PornHubYtDlpError {
                 if !cookies.isEmpty { await pornHubAuth.recordYtDlpFailure(error) }
                 throw error
             }
         }
-        self.genericYtDlpResolver = genericYtDlpResolver ?? GenericYtDlp.resolve
-        self.directExtractor = DirectExtractor(
+
+        let directExtractor = DirectExtractor(
             resolver: resolver,
-            pornHubResolver: self.pornHubResolver,
-            genericResolver: self.genericYtDlpResolver,
+            pornHubResolver: pornHubResolver ?? { source in
+                try await withPornHubCookies { try await PornHubYtDlp.resolve(source: source, cookies: $0) }
+            },
+            genericResolver: genericYtDlpResolver ?? GenericYtDlp.resolve,
             allPornStreamHTML: allPornStreamHTML
         )
-        self.ytDlpMaterializer = ytDlpMaterializer ?? { resolution, quality, directory, reportProgress in
+        let extractor: @Sendable (URL) async throws -> ExtractionResult = { url in
+            if let cloudExtractor {
+                do {
+                    return try await cloudExtractor(url)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    try Task.checkCancellation()
+                    fputs("Lustre extraction fallback: cloud unavailable; using local Agent.\n", stderr)
+                }
+            }
+            return try await directExtractor.extract(url: url)
+        }
+
+        let direct: ProgressDownloader? = if let progressDownloader {
+            progressDownloader
+        } else if let downloader {
+            { resolution, quality, directory, _ in try await downloader(resolution, quality, directory) }
+        } else {
+            nil
+        }
+        let ytDlp: YtDlpMaterializer = ytDlpMaterializer ?? { resolution, quality, directory, onProgress in
             guard let selector = quality.formatSelector else { throw PornHubYtDlpError.invalidFormat }
-            if resolution.provider != .pornHub {
-                return try await GenericYtDlp.materialize(source: resolution.sourcePageURL, title: resolution.title, formatSelector: selector, directory: directory, onProgress: reportProgress)
+            guard resolution.provider == .pornHub else {
+                return try await GenericYtDlp.materialize(source: resolution.sourcePageURL, title: resolution.title, formatSelector: selector, directory: directory, onProgress: onProgress)
             }
-            let cookies = (try? await pornHubAuth.cookiesForYtDlp()) ?? []
-            do { return try await PornHubYtDlp.materialize(source: resolution.sourcePageURL, title: resolution.title, formatSelector: selector, directory: directory, cookies: cookies, onProgress: reportProgress) }
-            catch let error as PornHubYtDlpError {
-                if !cookies.isEmpty { await pornHubAuth.recordYtDlpFailure(error) }
-                throw error
+            return try await withPornHubCookies { cookies in
+                try await PornHubYtDlp.materialize(source: resolution.sourcePageURL, title: resolution.title, formatSelector: selector, directory: directory, cookies: cookies, onProgress: onProgress)
             }
         }
-        self.stagedRemoteUploader = stagedRemoteUploader ?? { _, _, file, profile, password, onProgress in
-            try await WebDAVClient(profile: profile, password: password).upload(
-                file, as: file.lastPathComponent, contentType: "video/mp4", onProgress: onProgress
-            )
+        let webDAVStream: RemoteProgressDownloader = remoteDownloader ?? { resolution, quality, profile, password, onProgress in
+            let filename = FilenamePolicy.remoteFilename(title: resolution.title, mediaURL: quality.url)
+            return try await WebDAVClient(profile: profile, password: password).stream(MediaSource(quality), as: filename, onProgress: onProgress)
         }
+        let webDAVUpload: StagedRemoteUploader = stagedRemoteUploader ?? { _, _, file, profile, password, onProgress in
+            try await WebDAVClient(profile: profile, password: password)
+                .upload(file, as: file.lastPathComponent, contentType: "video/mp4", onProgress: onProgress)
+        }
+        let transfers = DownloadJobRunner.Transfers(
+            direct: direct,
+            hls: hlsMaterializer ?? HLSDownload.materialize,
+            ytDlp: ytDlp,
+            webDAVStream: webDAVStream,
+            webDAVUpload: webDAVUpload,
+            cloudStaging: cloudStagingTransfer
+        )
+
+        self.jobs = jobs
+        self.destinationProfiles = destinationProfiles
+        self.destinationSecrets = destinationSecrets
+        self.googleDriveProfiles = googleDriveProfiles
+        self.googleDriveClient = googleDriveClient
+        self.extractor = extractor
+        self.pornHubAuth = pornHubAuth
+        self.allPornStreamCapture = allPornStreamCapture
+        self.downloadFolder = LocalDownloadFolder(defaultURL: downloadsDirectory)
+        self.automaticallyStartsDownloads = automaticallyStartsDownloads
+        self.folderPicker = folderPicker ?? LocalDownloadFolder.promptUser
+        self.runner = DownloadJobRunner(
+            jobs: jobs,
+            transfers: transfers,
+            extract: extractor,
+            mediaProbe: mediaProbe ?? { quality in
+                quality.mediaKind == .direct ? await MediaSource(quality).isReachable() : false
+            },
+            cdnRegistry: providerCDNRegistry ?? ProviderCDNRegistry(fileURL: AgentPaths.providerCDNObservations),
+            webDAVProfiles: destinationProfiles,
+            webDAVSecrets: destinationSecrets,
+            googleDriveProfiles: googleDriveProfiles,
+            googleDriveClient: googleDriveClient
+        )
         self.remoteDestinationTester = remoteDestinationTester ?? { profile, password in
             try await WebDAVClient(profile: profile, password: password).testWriteAccess()
             return RemoteDestinationTestResult(message: "WebDAV connection and write test succeeded.")
         }
-        self.folderPicker = folderPicker ?? AgentService.chooseDownloadFolder
         self.feed = feed ?? FeedService(
             fetch: PornHubFeedRequest.fetch,
             pornHubCookieHeader: { url in try await pornHubAuth.cookieHeader(for: url) },
@@ -385,17 +384,7 @@ public actor AgentService {
     }
 
     public func extract(url: URL) async throws -> ExtractionResult {
-        if let cloudExtractor {
-            do {
-                return try await cloudExtractor(url)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                try Task.checkCancellation()
-                fputs("Lustre extraction fallback: cloud unavailable; using local Agent.\n", stderr)
-            }
-        }
-        return try await directExtractor.extract(url: url)
+        try await extractor(url)
     }
 
     public func createJob(_ request: CreateJobRequest) async throws -> DownloadJob {
@@ -439,61 +428,21 @@ public actor AgentService {
 
     public func selectDownloadFolder() async throws -> String {
         let picker = folderPicker
-        let selectedPath = try await Task.detached(operation: picker).value
-        let normalized = try await normalizedDestination(selectedPath)
-        downloadsDirectory = URL(fileURLWithPath: normalized).standardizedFileURL
-        try saveDownloadDirectory()
+        // The picker blocks until the user answers, so it needs a thread outside the shared pool.
+        let selected = try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async { continuation.resume(with: Result { try picker() }) }
+        }
+        let normalized = try await normalizedDestination(selected)
+        try downloadFolder.select(normalized)
         return normalized
     }
 
     public func resetDownloadFolder() throws {
-        downloadsDirectory = defaultDownloadsDirectory
-        if let localDownloadConfigurationURL {
-            try? FileManager.default.removeItem(at: localDownloadConfigurationURL)
-        }
+        downloadFolder.reset()
     }
 
     public func localDownloadFolderStatus() -> LocalDownloadFolderStatus {
-        LocalDownloadFolderStatus(
-            mode: downloadsDirectory.standardizedFileURL == defaultDownloadsDirectory.standardizedFileURL ? "default" : "custom",
-            folderName: String(downloadsDirectory.lastPathComponent.prefix(128))
-        )
-    }
-
-    private static func chooseDownloadFolder() throws -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", "POSIX path of (choose folder with prompt \"Choose Lustre download folder\")"]
-        let output = Pipe()
-        process.standardOutput = output
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0,
-              let path = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-              !path.isEmpty else {
-            throw AgentServiceError.folderSelectionCancelled
-        }
-        return path
-    }
-
-    private static func savedDownloadDirectory(at fileURL: URL?) -> URL? {
-        guard let fileURL,
-              let data = try? Data(contentsOf: fileURL),
-              let configuration = try? JSONDecoder().decode(LocalDownloadFolderConfiguration.self, from: data)
-        else { return nil }
-        let directory = URL(fileURLWithPath: configuration.path).standardizedFileURL
-        guard directory.path.hasPrefix("/"),
-              (try? directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-        else { return nil }
-        return directory
-    }
-
-    private func saveDownloadDirectory() throws {
-        guard let localDownloadConfigurationURL else { return }
-        try FileManager.default.createDirectory(at: localDownloadConfigurationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(LocalDownloadFolderConfiguration(path: downloadsDirectory.path))
-        try data.write(to: localDownloadConfigurationURL, options: .atomic)
+        downloadFolder.status
     }
 
     public func apply(_ action: JobAction, to id: UUID) async throws -> DownloadJob {
@@ -518,209 +467,7 @@ public actor AgentService {
 
     /// Runs one queued job to its next resting state. Does nothing when the job is not queued.
     public func processQueuedJob(id: UUID) async {
-        guard let (run, job) = try? await jobs.begin(id: id) else { return }
-        do {
-            try await perform(job, run: run)
-        } catch {
-            await settle(run, after: error)
-        }
-    }
-
-    /// Applies a change to a job that must still be running, and stops the work when it is not.
-    @discardableResult
-    private func update(_ run: JobRun, _ change: @Sendable (inout DownloadJob) -> Void) async throws -> DownloadJob {
-        try Task.checkCancellation()
-        guard let job = try await jobs.update(run, change) else { throw CancellationError() }
-        return job
-    }
-
-    /// Records why a run stopped. Does nothing when a user action already ended the run.
-    private func settle(_ run: JobRun, after error: any Error) async {
-        let wasCancelled = Task.isCancelled
-        _ = try? await jobs.update(run) { job in
-            if wasCancelled {
-                // The worker was stopped for an earlier run of this job; the current one still wants to run.
-                job.status = .queued
-                job.beginPhase(nil)
-                job.log("Waiting for the resolver worker.")
-            } else if job.assistedResolution != nil {
-                // An app-provided media URL can expire between extraction and transfer. Give the
-                // job one fresh resolution of its source page instead of failing outright.
-                job.assistedResolution = nil
-                job.cloudStageID = nil
-                job.status = .queued
-                job.beginPhase(nil)
-                job.log("Assisted media expired or was rejected; re-resolving source page.")
-            } else {
-                job.status = .failed
-                job.log("Download failed: \(error.localizedDescription)", level: .error)
-            }
-        }
-    }
-
-    private func perform(_ job: DownloadJob, run: JobRun) async throws {
-            let extraction = try await extractionForJob(job)
-            if extraction.resolutionState == "verificationRequired" {
-                try await update(run) { job in
-                    job.status = .verificationRequired
-                    job.log("Provider requires interactive browser verification.", level: .error)
-                }
-                return
-            }
-            guard var resolution = extraction.resolution, !resolution.qualities.isEmpty else {
-                throw AgentServiceError.noProviderResolved
-            }
-            guard var quality = selectedQuality(in: resolution, selector: job.qualitySelector, preferredLabel: job.preferredQualityLabel) else {
-                throw AgentServiceError.noSelectedQuality
-            }
-            if resolution.provider == .hqPorner || resolution.provider == .myDaddy {
-                let validated = try await validatedMyDaddyTransfer(
-                    resolution: resolution,
-                    quality: quality,
-                    selector: job.qualitySelector,
-                    preferredLabel: job.preferredQualityLabel
-                )
-                resolution = validated.resolution
-                quality = validated.quality
-            }
-            let resolvedTitle = job.title ?? resolution.title
-            resolution = ProviderResolution(
-                sourcePageURL: resolution.sourcePageURL,
-                provider: resolution.provider,
-                title: resolvedTitle,
-                thumbnailURL: resolution.thumbnailURL,
-                qualities: resolution.qualities,
-                trace: resolution.trace
-            )
-            let label = quality.label
-            let initialPhase: TransferPhase = quality.mediaKind == .direct ? .downloading : .materializing
-            let current = try await update(run) { job in
-                job.title = resolvedTitle
-                job.beginPhase(initialPhase)
-                job.log("Downloading \(label).")
-            }
-            let throttle = ProgressThrottle()
-            let reportProgress: @Sendable (DownloadProgress) async -> Void = { [jobs] progress in
-                guard throttle.admits(progress) else { return }
-                _ = try? await jobs.update(run) { $0.apply(progress) }
-            }
-            let output: URL
-            if let profileID = RemoteDestination.googleDriveProfileID(from: current.destination) {
-                guard let profile = await googleDriveProfiles.profile(id: profileID) else { throw RemoteDestinationError.notFound }
-                try await update(run) { job in
-                    job.beginPhase(.materializing)
-                    job.log("Preparing \(label) for \(profile.name).")
-                }
-                let staging = FileManager.default.temporaryDirectory.appending(path: "lustre-gdrive-\(UUID().uuidString)", directoryHint: .isDirectory)
-                defer { try? FileManager.default.removeItem(at: staging) }
-                let media: URL
-                switch quality.mediaKind {
-                case .direct:
-                    media = try await downloadDirect(resolution, quality, to: staging, onProgress: reportProgress)
-                case .hls:
-                    media = try await hlsMaterializer(resolution, quality, staging, reportProgress)
-                case .ytDlp:
-                    media = try await ytDlpMaterializer(resolution, quality, staging, reportProgress)
-                }
-                let size = (try? media.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
-                try await update(run) { job in
-                    job.beginPhase(.uploading, totalBytes: size)
-                    job.log("Uploading \(label) to \(profile.name).")
-                }
-                output = try await googleDriveClient.upload(file: media, profile: profile, onProgress: reportProgress)
-            } else if quality.mediaKind != .direct, let profileID = RemoteDestination.webDAVProfileID(from: current.destination) {
-                guard let profile = await destinationProfiles.profile(id: profileID) else { throw RemoteDestinationError.notFound }
-                guard let password = try destinationSecrets.password(for: profileID), !password.isEmpty else {
-                    throw RemoteDestinationError.missingCredentials
-                }
-                try await update(run) { job in
-                    job.beginPhase(.materializing)
-                    job.log("Materializing \(label) before upload to \(profile.name).")
-                }
-                let staging = FileManager.default.temporaryDirectory.appending(path: "lustre-materialized-\(UUID().uuidString)", directoryHint: .isDirectory)
-                defer { try? FileManager.default.removeItem(at: staging) }
-                let media = quality.mediaKind == .hls
-                    ? try await hlsMaterializer(resolution, quality, staging, reportProgress)
-                    : try await ytDlpMaterializer(resolution, quality, staging, reportProgress)
-                let size = (try? media.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
-                try await update(run) { job in
-                    job.beginPhase(.uploading, totalBytes: size)
-                    job.log("Uploading \(label) to \(profile.name).")
-                }
-                output = try await stagedRemoteUploader(resolution, quality, media, profile, password, reportProgress)
-            } else if quality.mediaKind == .hls {
-                output = try await hlsMaterializer(resolution, quality, try downloadDirectory(for: current.destination), reportProgress)
-            } else if quality.mediaKind == .ytDlp {
-                try await update(run) { job in
-                    job.beginPhase(.materializing)
-                    job.log("Materializing media.")
-                }
-                output = try await ytDlpMaterializer(resolution, quality, try downloadDirectory(for: current.destination), reportProgress)
-            } else if let profileID = RemoteDestination.webDAVProfileID(from: current.destination) {
-                guard let profile = await destinationProfiles.profile(id: profileID) else { throw RemoteDestinationError.notFound }
-                guard let password = try destinationSecrets.password(for: profileID), !password.isEmpty else {
-                    throw RemoteDestinationError.missingCredentials
-                }
-                try await update(run) { $0.log("Streaming \(label) to \(profile.name).") }
-                output = try await remoteDownloader(resolution, quality, profile, password, reportProgress)
-            } else if let stagingToken = quality.cloudStagingToken, let cloudStagingTransfer {
-                try await update(run) { job in
-                    job.beginPhase(.cloudStaging)
-                    job.log("Staging \(label) in Lustre Cloud.")
-                }
-                let stageUpdate: @Sendable (UUID?) async -> Void = { [jobs] stageID in
-                    _ = try? await jobs.update(run) { $0.cloudStageID = stageID }
-                }
-                do {
-                    output = try await cloudStagingTransfer(current.cloudStageID, stagingToken, try downloadDirectory(for: current.destination), stageUpdate, reportProgress)
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    try await update(run) { job in
-                        job.cloudStageID = nil
-                        job.beginPhase(.downloading)
-                        job.log("Cloud staging unavailable; downloading locally.")
-                    }
-                    output = try await downloadDirect(resolution, quality, to: try downloadDirectory(for: current.destination), run: run, onProgress: reportProgress)
-                }
-            } else {
-                output = try await downloadDirect(resolution, quality, to: try downloadDirectory(for: current.destination), run: run, onProgress: reportProgress)
-            }
-
-            let artifact = completionArtifact(output: output, destination: current.destination)
-            try await update(run) { job in
-                job.status = .completed
-                job.progress = 1
-                job.assistedResolution = nil
-                job.cloudStageID = nil
-                job.completionArtifact = artifact
-                job.phaseBytesPerSecond = nil
-                job.phaseETASeconds = nil
-                job.log("Completed: \(artifact.filename)")
-            }
-    }
-
-    /// Downloads direct media into a folder. With a run, an interrupted download can be continued.
-    private func downloadDirect(
-        _ resolution: ProviderResolution,
-        _ quality: ResolvedQuality,
-        to directory: URL,
-        run: JobRun? = nil,
-        onProgress: @escaping @Sendable (DownloadProgress) async -> Void
-    ) async throws -> URL {
-        if let progressDownloader {
-            return try await progressDownloader(resolution, quality, directory, onProgress)
-        }
-        var events = TransferEvents(onProgress: onProgress)
-        if let run {
-            events.onWorkerEvent = { [jobs] message in
-                _ = try? await jobs.update(run) { $0.log(message) }
-            }
-            events.onRangeProbe = { [providerCDNRegistry] supportsRanges in
-                await providerCDNRegistry.observeRangeSupport(url: quality.url, provider: resolution.provider, supportsRanges: supportsRanges)
-            }
-        }
-        return try await DirectMediaTransfer.download(quality, title: resolution.title, to: directory, jobID: run?.jobID, events: events)
+        await runner.run(id: id) { await self.downloadFolder.url }
     }
 
     private func enqueueDownload(_ id: UUID) async {
@@ -764,127 +511,6 @@ public actor AgentService {
         await scheduleQueuedDownloads()
     }
 
-    private func extractionForJob(_ job: DownloadJob) async throws -> ExtractionResult {
-        guard let assisted = job.assistedResolution else {
-            return try await extract(url: job.sourcePageURL)
-        }
-        guard URLSafetyPolicy.isAllowed(assisted.mediaURL),
-              assisted.headers.count <= 16,
-              assisted.headers.allSatisfy({ $0.key.count <= 80 && $0.value.count <= 2_048 }),
-              assisted.resolutionMethod.count <= 120
-        else {
-            throw AgentServiceError.invalidURL
-        }
-        let provider = job.qualitySelector?.provider ?? .direct
-        let quality = ResolvedQuality(
-            label: job.preferredQualityLabel ?? "Assisted video",
-            url: assisted.mediaURL,
-            headers: assisted.headers,
-            resolutionMethod: assisted.resolutionMethod,
-            mediaKind: assisted.mediaKind,
-            formatSelector: job.qualitySelector?.formatSelector
-        )
-        let resolution = ProviderResolution(
-            sourcePageURL: job.sourcePageURL,
-            provider: provider,
-            title: assisted.title ?? job.title,
-            qualities: [quality],
-            trace: ["Accepted loopback browser-assisted resolution."]
-        )
-        return ExtractionResult(
-            sourcePageURL: job.sourcePageURL,
-            isDirectMedia: assisted.mediaKind == .direct,
-            resolutionState: "resolved",
-            trace: resolution.trace,
-            resolution: resolution
-        )
-    }
-
-    private func selectedQuality(in resolution: ProviderResolution, selector: StableQualitySelector?, preferredLabel: String?) -> ResolvedQuality? {
-        if let selector, selector.provider == resolution.provider {
-            let candidates = resolution.qualities.filter { quality in
-                quality.mediaKind == selector.mediaKind &&
-                (selector.formatSelector == nil || quality.formatSelector == selector.formatSelector)
-            }
-            if let preferredLabel,
-               let exact = candidates.first(where: {
-                   $0.label.caseInsensitiveCompare(preferredLabel) == .orderedSame
-               }) { return exact }
-            if let first = candidates.first { return first }
-        }
-        guard let preferredLabel = preferredLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !preferredLabel.isEmpty else {
-            return resolution.qualities.first
-        }
-        if let exact = resolution.qualities.first(where: {
-            $0.label.caseInsensitiveCompare(preferredLabel) == .orderedSame
-        }) {
-            return exact
-        }
-        // The app's UI labels the top progressive quality simply "MP4"/"Video"/"stream".
-        // Provider metadata names it "720p MP4" etc.; accept a token match so legacy queued
-        // jobs and re-resolutions still select the best matching quality.
-        let genericTokens: Set<String> = ["MP4", "M4V", "MOV", "WEBM", "MKV", "HLS", "VIDEO", "STREAM"]
-        guard genericTokens.contains(preferredLabel.uppercased()) else { return nil }
-        return resolution.qualities.first { quality in
-            quality.label.uppercased().split(separator: " ").contains { $0 == Substring(preferredLabel.uppercased()) }
-        }
-    }
-
-    private func validatedMyDaddyTransfer(
-        resolution initialResolution: ProviderResolution,
-        quality initialQuality: ResolvedQuality,
-        selector: StableQualitySelector?,
-        preferredLabel: String?
-    ) async throws -> (resolution: ProviderResolution, quality: ResolvedQuality) {
-        var resolution = initialResolution
-        var quality = initialQuality
-        var attemptedURLs = Set<URL>()
-
-        for attempt in 0..<4 {
-            for discovered in resolution.qualities where discovered.url != quality.url {
-                await providerCDNRegistry.observe(url: discovered.url, provider: resolution.provider, probeSucceeded: nil)
-            }
-            if attemptedURLs.insert(quality.url).inserted {
-                let succeeded = await mediaProbe(quality)
-                await providerCDNRegistry.observe(url: quality.url, provider: resolution.provider, probeSucceeded: succeeded)
-                if succeeded {
-                    return (
-                        ProviderResolution(
-                            sourcePageURL: resolution.sourcePageURL,
-                            provider: resolution.provider,
-                            title: resolution.title,
-                            thumbnailURL: resolution.thumbnailURL,
-                            qualities: resolution.qualities,
-                            trace: resolution.trace + ["Validated the selected MyDaddy media response before transfer."]
-                        ),
-                        quality
-                    )
-                }
-            }
-            guard attempt < 3 else { break }
-            let refreshed = try await extract(url: resolution.sourcePageURL)
-            guard let refreshedResolution = refreshed.resolution,
-                  refreshedResolution.provider == .hqPorner || refreshedResolution.provider == .myDaddy,
-                  let refreshedQuality = selectedQuality(
-                      in: refreshedResolution,
-                      selector: selector,
-                      preferredLabel: preferredLabel ?? quality.label
-                  ) else {
-                continue
-            }
-            resolution = refreshedResolution
-            quality = refreshedQuality
-        }
-        throw MediaTransferError.invalidResponse
-    }
-
-    private func completionArtifact(output: URL, destination: String) -> JobCompletionArtifact {
-        if destination == "local" || destination.hasPrefix("/") {
-            return JobCompletionArtifact(kind: "local", path: output.path, destination: destination, filename: output.lastPathComponent)
-        }
-        return JobCompletionArtifact(kind: "remote", path: nil, destination: destination, filename: output.lastPathComponent)
-    }
-
     private func normalizedDestination(_ value: String?) async throws -> String {
         guard let value, value != "local" else { return "local" }
         if let profileID = RemoteDestination.webDAVProfileID(from: value) {
@@ -902,12 +528,6 @@ public actor AgentService {
         }
         return directory.path
     }
-
-    private func downloadDirectory(for destination: String) throws -> URL {
-        if destination == "local" { return downloadsDirectory }
-        return URL(fileURLWithPath: destination)
-    }
-
 }
 
 enum AgentServiceError: Error, LocalizedError {
