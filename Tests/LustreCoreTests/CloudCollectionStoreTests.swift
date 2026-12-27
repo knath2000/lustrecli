@@ -6,10 +6,12 @@ import Testing
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
     defer { try? FileManager.default.removeItem(at: directory) }
     let store = try CloudCollectionStore(databaseURL: directory.appending(path: "collections.sqlite3"))
+    // Stored timestamps are ISO-8601 with whole seconds.
+    let now = Date(timeIntervalSince1970: Date.now.timeIntervalSince1970.rounded())
     let item = CloudWatchlistItem(
         id: UUID(), sourcePageURL: URL(string: "https://example.com/video/1")!,
         title: "Example", provider: "example", thumbnailURL: nil,
-        watched: false, watchedAt: nil, createdAt: .now, updatedAt: .now
+        watched: false, watchedAt: nil, createdAt: now, updatedAt: now
     )
 
     try await store.saveWatchlist(item)
@@ -44,10 +46,13 @@ import Testing
     defer { try? FileManager.default.removeItem(at: directory) }
     let store = try CloudCollectionStore(databaseURL: directory.appending(path: "collections.sqlite3"))
 
+    let watchlistID = UUID()
+    let libraryID = UUID()
+
     // Server emits fractional-second ISO-8601 timestamps (Vercel Date.toISOString()).
     let watchlistPayload = """
     {
-      "id": "\(UUID().uuidString)",
+      "id": "\(watchlistID.uuidString)",
       "sourcePageURL": "https://example.com/video/3",
       "title": "Fractional",
       "provider": "example",
@@ -61,7 +66,7 @@ import Testing
 
     let libraryPayload = """
     {
-      "id": "\(UUID().uuidString)",
+      "id": "\(libraryID.uuidString)",
       "sourcePageURL": "https://example.com/video/4",
       "title": "Fractional Library",
       "provider": "example",
@@ -76,8 +81,6 @@ import Testing
     }
     """.data(using: .utf8)!
 
-    let watchlistID = UUID()
-    let libraryID = UUID()
     let changes = [
         CloudCollectionChange(
             sequence: 1,

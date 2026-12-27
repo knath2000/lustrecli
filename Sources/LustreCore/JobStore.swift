@@ -1,4 +1,3 @@
-import CSQLite
 import Foundation
 
 public enum JobStoreError: Error, LocalizedError {
@@ -15,56 +14,68 @@ public enum JobStoreError: Error, LocalizedError {
     }
 }
 
+/// Permission to change one running job. A run ends when its job leaves `running` for any reason:
+/// a user action, completion, failure or removal. Later writes made with it are ignored.
+package struct JobRun: Hashable, Sendable {
+    package let jobID: UUID
+    fileprivate let token = UUID()
+}
+
+/// Durable jobs, and the only owner of job state transitions.
+///
+/// Every method reads, changes and writes without suspending, so no caller can overwrite a
+/// transition it did not see.
 public actor JobStore {
-    private let handle: SQLiteHandle
+    private let database: SQLiteDatabase
+    private var liveRuns: [UUID: JobRun] = [:]
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
     public init(databaseURL: URL) throws {
-        try FileManager.default.createDirectory(at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        var database: OpaquePointer?
-        guard sqlite3_open_v2(databaseURL.path, &database, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
-            throw JobStoreError.sqlite("Unable to open the jobs database.")
-        }
-        self.handle = SQLiteHandle(database)
-        var error: UnsafeMutablePointer<CChar>?
-        let schema = "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL, updated_at REAL NOT NULL);"
-        guard sqlite3_exec(database, schema, nil, nil, &error) == SQLITE_OK else {
-            defer { sqlite3_free(error) }
-            throw JobStoreError.sqlite(error.map { String(cString: $0) } ?? "Unable to create the jobs table.")
-        }
+        database = try SQLiteDatabase(
+            url: databaseURL,
+            schema: "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL, updated_at REAL NOT NULL);"
+        )
     }
 
-    public func create(_ job: DownloadJob) throws {
-        let payload = try encoder.encode(job)
-        let statement = try prepare("INSERT INTO jobs (id, payload, updated_at) VALUES (?, ?, ?)")
-        defer { sqlite3_finalize(statement) }
-        bind(job.id.uuidString, to: statement, index: 1)
-        _ = payload.withUnsafeBytes { bytes in
-            sqlite3_bind_blob(statement, 2, bytes.baseAddress, Int32(payload.count), sqliteTransient)
-        }
-        sqlite3_bind_double(statement, 3, job.updatedAt.timeIntervalSince1970)
-        try step(statement)
-    }
+    // MARK: - Reading
 
     public func allJobs() throws -> [DownloadJob] {
-        let statement = try prepare("SELECT payload FROM jobs ORDER BY updated_at DESC")
-        defer { sqlite3_finalize(statement) }
-        var jobs: [DownloadJob] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let bytes = sqlite3_column_blob(statement, 0) else { continue }
-            let count = Int(sqlite3_column_bytes(statement, 0))
-            jobs.append(try decoder.decode(DownloadJob.self, from: Data(bytes: bytes, count: count)))
+        try database.query("SELECT payload FROM jobs ORDER BY updated_at DESC") {
+            try decoder.decode(DownloadJob.self, from: $0.blob(0))
         }
-        return jobs
     }
 
     public func job(id: UUID) throws -> DownloadJob? {
-        let statement = try prepare("SELECT payload FROM jobs WHERE id = ?")
-        defer { sqlite3_finalize(statement) }
-        bind(id.uuidString, to: statement, index: 1)
-        guard sqlite3_step(statement) == SQLITE_ROW, let bytes = sqlite3_column_blob(statement, 0) else { return nil }
-        return try decoder.decode(DownloadJob.self, from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0))))
+        try database.query("SELECT payload FROM jobs WHERE id = ?", .text(id.uuidString)) {
+            try decoder.decode(DownloadJob.self, from: $0.blob(0))
+        }.first
+    }
+
+    /// Queued jobs in the order they should start.
+    package func queuedJobs() throws -> [DownloadJob] {
+        try allJobs().filter { $0.status == .queued }.sorted { left, right in
+            let priorities = (left.queuePriority ?? .max, right.queuePriority ?? .max)
+            if priorities.0 != priorities.1 { return priorities.0 < priorities.1 }
+            if left.createdAt != right.createdAt { return left.createdAt < right.createdAt }
+            return left.id.uuidString < right.id.uuidString
+        }
+    }
+
+    // MARK: - Changing jobs
+
+    /// Stores a new job. A queued job without a priority goes to the back of the queue.
+    @discardableResult
+    public func create(_ job: DownloadJob) throws -> DownloadJob {
+        var job = job
+        if job.status == .queued, job.queuePriority == nil {
+            job.queuePriority = try queuedJobs().compactMap(\.queuePriority).max().map { $0 + 1 } ?? 0
+        }
+        try database.execute(
+            "INSERT INTO jobs (id, payload, updated_at) VALUES (?, ?, ?)",
+            .text(job.id.uuidString), .blob(try encoder.encode(job)), .real(job.updatedAt.timeIntervalSince1970)
+        )
+        return job
     }
 
     public func apply(_ action: JobAction, to id: UUID) throws -> DownloadJob {
@@ -73,76 +84,89 @@ public actor JobStore {
         switch action {
         case .pause:
             job.status = .paused
-            job.message = "Paused."
+            job.log("Paused.")
         case .resume:
             job.status = .queued
-            job.message = "Waiting for the resolver worker."
+            job.log("Waiting for the resolver worker.")
         case .cancel:
             job.status = .cancelled
-            job.message = "Cancelled."
+            job.log("Cancelled.")
         case .retry:
             job.status = .queued
             job.attempts += 1
             job.assistedResolution = nil
-            job.message = "Queued for retry."
+            job.log("Queued for retry.")
         case .forceStart:
-            job.message = "Force start requested; bypassing normal concurrency limit."
+            job.log("Force start requested; bypassing normal concurrency limit.")
         }
-        job.updatedAt = .now
-        try replace(job)
-        return job
-    }
-
-    public func update(_ job: DownloadJob) throws {
-        try replace(job)
+        return try save(job)
     }
 
     public func delete(id: UUID) throws {
-        let statement = try prepare("DELETE FROM jobs WHERE id = ?")
-        defer { sqlite3_finalize(statement) }
-        bind(id.uuidString, to: statement, index: 1)
-        try step(statement)
-        guard sqlite3_changes(handle.database) > 0 else {
+        guard try database.execute("DELETE FROM jobs WHERE id = ?", .text(id.uuidString)) > 0 else {
             throw JobStoreError.jobNotFound(id)
         }
+        liveRuns[id] = nil
     }
 
-    private func replace(_ job: DownloadJob) throws {
-        let payload = try encoder.encode(job)
-        let statement = try prepare("UPDATE jobs SET payload = ?, updated_at = ? WHERE id = ?")
-        defer { sqlite3_finalize(statement) }
-        _ = payload.withUnsafeBytes { bytes in
-            sqlite3_bind_blob(statement, 1, bytes.baseAddress, Int32(payload.count), sqliteTransient)
-        }
-        sqlite3_bind_double(statement, 2, job.updatedAt.timeIntervalSince1970)
-        bind(job.id.uuidString, to: statement, index: 3)
-        try step(statement)
-    }
-
-    private func execute(_ sql: String) throws {
-        var error: UnsafeMutablePointer<CChar>?
-        guard sqlite3_exec(handle.database, sql, nil, nil, &error) == SQLITE_OK else {
-            defer { sqlite3_free(error) }
-            throw JobStoreError.sqlite(error.map { String(cString: $0) } ?? "SQLite operation failed.")
+    /// Moves the given jobs to the front of the queue. Jobs that are no longer queued are left alone.
+    package func reorderQueue(_ ids: [UUID]) throws {
+        let queued = try queuedJobs()
+        let requested = ids.compactMap { id in queued.first { $0.id == id } }
+        let remaining = queued.filter { !ids.contains($0.id) }
+        try database.transaction {
+            for (priority, job) in (requested + remaining).enumerated() {
+                var job = job
+                job.queuePriority = priority
+                try save(job)
+            }
         }
     }
 
-    private func prepare(_ sql: String) throws -> OpaquePointer? {
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(handle.database, sql, -1, &statement, nil) == SQLITE_OK else {
-            throw JobStoreError.sqlite(handle.database.map { String(cString: sqlite3_errmsg($0)) } ?? "SQLite prepare failed.")
+    /// Requeues jobs left `running` by an earlier process. Jobs started by this one are untouched.
+    package func requeueInterrupted() throws {
+        let interrupted = try allJobs().filter { $0.status == .running && liveRuns[$0.id] == nil }
+        try database.transaction {
+            for var job in interrupted {
+                job.status = .queued
+                job.log("Requeued after agent restart.")
+                try save(job)
+            }
         }
-        return statement
     }
 
-    private func bind(_ value: String, to statement: OpaquePointer?, index: Int32) {
-        sqlite3_bind_text(statement, index, value, -1, sqliteTransient)
+    // MARK: - Runs
+
+    /// Starts a queued job, or returns `nil` when it is no longer waiting to start.
+    package func begin(id: UUID) throws -> (run: JobRun, job: DownloadJob)? {
+        guard var job = try job(id: id), job.status == .queued else { return nil }
+        job.status = .running
+        job.log("Resolving source page.")
+        let started = try save(job)
+        let run = JobRun(jobID: id)
+        liveRuns[id] = run
+        return (run, started)
     }
 
-    private func step(_ statement: OpaquePointer?) throws {
-        guard sqlite3_step(statement) == SQLITE_DONE else {
-            throw JobStoreError.sqlite(handle.database.map { String(cString: sqlite3_errmsg($0)) } ?? "SQLite write failed.")
-        }
+    /// Changes a running job, or returns `nil` without changing anything when the run has ended.
+    @discardableResult
+    package func update(_ run: JobRun, _ change: @Sendable (inout DownloadJob) -> Void) throws -> DownloadJob? {
+        guard liveRuns[run.jobID] == run, let current = try job(id: run.jobID) else { return nil }
+        var job = current
+        change(&job)
+        return job == current ? current : try save(job)
+    }
+
+    @discardableResult
+    private func save(_ job: DownloadJob) throws -> DownloadJob {
+        var job = job
+        job.updatedAt = .now
+        try database.execute(
+            "UPDATE jobs SET payload = ?, updated_at = ? WHERE id = ?",
+            .blob(try encoder.encode(job)), .real(job.updatedAt.timeIntervalSince1970), .text(job.id.uuidString)
+        )
+        if job.status != .running { liveRuns[job.id] = nil }
+        return job
     }
 }
 
@@ -160,19 +184,5 @@ private extension JobStatus {
         default:
             false
         }
-    }
-}
-
-private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-
-private final class SQLiteHandle: @unchecked Sendable {
-    let database: OpaquePointer?
-
-    init(_ database: OpaquePointer?) {
-        self.database = database
-    }
-
-    deinit {
-        sqlite3_close(database)
     }
 }

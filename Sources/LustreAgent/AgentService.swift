@@ -68,15 +68,6 @@ public actor AgentService {
         let task: Task<Void, Never>
     }
 
-    private struct LastProgressUpdate {
-        let phase: TransferPhase?
-        let bytesWritten: Int64
-        let totalBytes: Int64?
-        let totalIsEstimated: Bool
-        let fraction: Double?
-        let timestamp: Date
-    }
-
     private let jobs: JobStore
     private let resolver: StaticProviderResolver
     private var downloadsDirectory: URL
@@ -109,8 +100,6 @@ public actor AgentService {
     private let cloudStagingTransfer: CloudStagingTransfer?
     private var maximumConcurrentDownloads: Int
     private var activeDownloadTasks: [UUID: ActiveDownload] = [:]
-    private var lastProgressUpdates: [UUID: LastProgressUpdate] = [:]
-    private var assistedResolutionFallbackIDs: Set<UUID> = []
 
     public init(
         databaseURL: URL = AgentPaths.database,
@@ -312,19 +301,7 @@ public actor AgentService {
     }
 
     public func reorderQueuedJobs(_ ids: [UUID]) async throws -> [DownloadJob] {
-        let allJobs = try await jobs.allJobs()
-        let queuedIDs = Set(allJobs.filter { $0.status == .queued }.map(\.id))
-        var orderedIDs = ids.filter { queuedIDs.contains($0) }
-        orderedIDs.append(contentsOf: allJobs
-            .filter { $0.status == .queued && !orderedIDs.contains($0.id) }
-            .sorted { queueOrder($0, $1) }
-            .map(\.id))
-        for (priority, id) in orderedIDs.enumerated() {
-            guard var job = allJobs.first(where: { $0.id == id }) else { continue }
-            job.queuePriority = priority
-            job.updatedAt = .now
-            try await jobs.update(job)
-        }
+        try await jobs.reorderQueue(ids)
         return try await jobs.allJobs()
     }
 
@@ -464,11 +441,6 @@ public actor AgentService {
             assistedResolution: request.assistedResolution,
             destination: destination
         )
-        job.queuePriority = (try await jobs.allJobs())
-            .filter { $0.status == .queued }
-            .compactMap(\.queuePriority)
-            .max()
-            .map { $0 + 1 } ?? 0
         let queueMessage = if RemoteDestination.googleDriveProfileID(from: destination) != nil {
             "Queued for Google Drive upload."
         } else if RemoteDestination.webDAVProfileID(from: destination) != nil {
@@ -476,10 +448,10 @@ public actor AgentService {
         } else {
             "Queued for local download."
         }
-        record(&job, level: .info, message: queueMessage)
-        try await jobs.create(job)
-        if automaticallyStartsDownloads { await enqueueDownload(job.id) }
-        return job
+        job.log(queueMessage)
+        let created = try await jobs.create(job)
+        if automaticallyStartsDownloads { await enqueueDownload(created.id) }
+        return created
     }
 
     public func job(id: UUID) async throws -> DownloadJob? {
@@ -550,9 +522,7 @@ public actor AgentService {
     }
 
     public func apply(_ action: JobAction, to id: UUID) async throws -> DownloadJob {
-        var job = try await jobs.apply(action, to: id)
-        record(&job, level: .info, message: job.message)
-        try await jobs.update(job)
+        let job = try await jobs.apply(action, to: id)
         switch action {
         case .pause, .cancel:
             activeDownloadTasks[id]?.task.cancel()
@@ -565,61 +535,81 @@ public actor AgentService {
     }
 
     public func removeJob(id: UUID) async throws {
-        activeDownloadTasks[id]?.task.cancel()
-        activeDownloadTasks[id] = nil
-        lastProgressUpdates[id] = nil
-        assistedResolutionFallbackIDs.remove(id)
-        ParallelRangeDownloader.removePartials(for: id)
         try await jobs.delete(id: id)
+        activeDownloadTasks.removeValue(forKey: id)?.task.cancel()
+        ParallelRangeDownloader.removePartials(for: id)
         await scheduleQueuedDownloads()
     }
 
+    /// Runs one queued job to its next resting state. Does nothing when the job is not queued.
     public func processQueuedJob(id: UUID) async {
-        await processQueuedJob(id: id, taskID: nil)
+        guard let (run, job) = try? await jobs.begin(id: id) else { return }
+        do {
+            try await perform(job, run: run)
+        } catch {
+            await settle(run, after: error)
+        }
     }
 
-    private func processQueuedJob(id: UUID, taskID: UUID?) async {
-        do {
-            guard ownsDownload(id, taskID: taskID),
-                  var job = try await jobs.job(id: id), job.status == .queued else { return }
-            job.status = .running
-            record(&job, level: .info, message: "Resolving source page.")
-            job.updatedAt = .now
-            try await jobs.update(job)
+    /// Applies a change to a job that must still be running, and stops the work when it is not.
+    @discardableResult
+    private func update(_ run: JobRun, _ change: @Sendable (inout DownloadJob) -> Void) async throws -> DownloadJob {
+        try Task.checkCancellation()
+        guard let job = try await jobs.update(run, change) else { throw CancellationError() }
+        return job
+    }
 
+    /// Records why a run stopped. Does nothing when a user action already ended the run.
+    private func settle(_ run: JobRun, after error: any Error) async {
+        let wasCancelled = Task.isCancelled
+        _ = try? await jobs.update(run) { job in
+            if wasCancelled {
+                // The worker was stopped for an earlier run of this job; the current one still wants to run.
+                job.status = .queued
+                job.beginPhase(nil)
+                job.log("Waiting for the resolver worker.")
+            } else if job.assistedResolution != nil {
+                // An app-provided media URL can expire between extraction and transfer. Give the
+                // job one fresh resolution of its source page instead of failing outright.
+                job.assistedResolution = nil
+                job.cloudStageID = nil
+                job.status = .queued
+                job.beginPhase(nil)
+                job.log("Assisted media expired or was rejected; re-resolving source page.")
+            } else {
+                job.status = .failed
+                job.log("Download failed: \(error.localizedDescription)", level: .error)
+            }
+        }
+    }
+
+    private func perform(_ job: DownloadJob, run: JobRun) async throws {
+            let id = run.jobID
             let extraction = try await extractionForJob(job)
-            guard !Task.isCancelled,
-                  ownsDownload(id, taskID: taskID),
-                  var active = try await jobs.job(id: id),
-                  active.status == .running else { return }
             if extraction.resolutionState == "verificationRequired" {
-                active.status = .verificationRequired
-                record(&active, level: .error, message: "Provider requires interactive browser verification.")
-                active.updatedAt = .now
-                try await jobs.update(active)
+                try await update(run) { job in
+                    job.status = .verificationRequired
+                    job.log("Provider requires interactive browser verification.", level: .error)
+                }
                 return
             }
-            guard var resolution = extraction.resolution else {
+            guard var resolution = extraction.resolution, !resolution.qualities.isEmpty else {
                 throw AgentServiceError.noProviderResolved
             }
-            guard !resolution.qualities.isEmpty else {
-                throw AgentServiceError.noProviderResolved
-            }
-            guard var quality = selectedQuality(in: resolution, selector: active.qualitySelector, preferredLabel: active.preferredQualityLabel) else {
+            guard var quality = selectedQuality(in: resolution, selector: job.qualitySelector, preferredLabel: job.preferredQualityLabel) else {
                 throw AgentServiceError.noSelectedQuality
             }
             if resolution.provider == .hqPorner || resolution.provider == .myDaddy {
                 let validated = try await validatedMyDaddyTransfer(
                     resolution: resolution,
                     quality: quality,
-                    selector: active.qualitySelector,
-                    preferredLabel: active.preferredQualityLabel
+                    selector: job.qualitySelector,
+                    preferredLabel: job.preferredQualityLabel
                 )
                 resolution = validated.resolution
                 quality = validated.quality
             }
-            let resolvedTitle = active.title ?? resolution.title
-            active.title = resolvedTitle
+            let resolvedTitle = job.title ?? resolution.title
             resolution = ProviderResolution(
                 sourcePageURL: resolution.sourcePageURL,
                 provider: resolution.provider,
@@ -628,35 +618,25 @@ public actor AgentService {
                 qualities: resolution.qualities,
                 trace: resolution.trace
             )
-
-            guard ownsDownload(id, taskID: taskID) else { return }
-            record(&active, level: .info, message: "Downloading \(quality.label).")
-            active.progress = nil
-            active.downloadedBytes = 0
-            active.totalBytes = nil
-            active.transferPhase = quality.mediaKind == .direct ? .downloading : .materializing
-            active.updatedAt = .now
-            try await jobs.update(active)
-            guard !Task.isCancelled,
-                  ownsDownload(id, taskID: taskID),
-                  let current = try await jobs.job(id: id),
-                  current.status == .running else { return }
-            let reportProgress: @Sendable (DownloadProgress) async -> Void = { [weak self] progress in
-                guard let self else { return }
-                await self.updateProgress(progress, for: id, taskID: taskID)
+            let label = quality.label
+            let initialPhase: TransferPhase = quality.mediaKind == .direct ? .downloading : .materializing
+            let current = try await update(run) { job in
+                job.title = resolvedTitle
+                job.beginPhase(initialPhase)
+                job.log("Downloading \(label).")
+            }
+            let throttle = ProgressThrottle()
+            let reportProgress: @Sendable (DownloadProgress) async -> Void = { [jobs] progress in
+                guard throttle.admits(progress) else { return }
+                _ = try? await jobs.update(run) { $0.apply(progress) }
             }
             let output: URL
             if let profileID = RemoteDestination.googleDriveProfileID(from: current.destination) {
                 guard let profile = await googleDriveProfiles.profile(id: profileID) else { throw RemoteDestinationError.notFound }
-                record(&active, level: .info, message: "Preparing \(quality.label) for \(profile.name).")
-                active.transferPhase = .materializing
-                active.phaseProgress = nil
-                active.phaseBytes = 0
-                active.phaseTotalBytes = nil
-                active.progress = nil
-                active.downloadedBytes = 0
-                active.totalBytes = nil
-                try await jobs.update(active)
+                try await update(run) { job in
+                    job.beginPhase(.materializing)
+                    job.log("Preparing \(label) for \(profile.name).")
+                }
                 let staging = FileManager.default.temporaryDirectory.appending(path: "lustre-gdrive-\(UUID().uuidString)", directoryHint: .isDirectory)
                 defer { try? FileManager.default.removeItem(at: staging) }
                 let media: URL
@@ -668,101 +648,64 @@ public actor AgentService {
                 case .ytDlp:
                     media = try await ytDlpMaterializer(resolution, quality, staging, reportProgress)
                 }
-                guard var uploading = try await jobs.job(id: id), uploading.status == .running else { return }
                 let size = (try? media.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
-                uploading.transferPhase = .uploading
-                uploading.phaseProgress = 0
-                uploading.phaseBytes = 0
-                uploading.phaseTotalBytes = size
-                uploading.progress = 0
-                uploading.downloadedBytes = 0
-                uploading.totalBytes = size
-                record(&uploading, level: .info, message: "Uploading \(quality.label) to \(profile.name).")
-                uploading.updatedAt = .now
-                try await jobs.update(uploading)
+                try await update(run) { job in
+                    job.beginPhase(.uploading, totalBytes: size)
+                    job.log("Uploading \(label) to \(profile.name).")
+                }
                 output = try await googleDriveClient.upload(file: media, profile: profile, onProgress: reportProgress)
             } else if quality.mediaKind != .direct, let profileID = RemoteDestination.webDAVProfileID(from: current.destination) {
                 guard let profile = await destinationProfiles.profile(id: profileID) else { throw RemoteDestinationError.notFound }
                 guard let password = try destinationSecrets.password(for: profileID), !password.isEmpty else {
                     throw RemoteDestinationError.missingCredentials
                 }
-                record(&active, level: .info, message: "Materializing \(quality.label) before upload to \(profile.name).")
-                active.transferPhase = .materializing
-                active.phaseProgress = nil
-                active.phaseBytes = 0
-                active.phaseTotalBytes = nil
-                active.phaseTotalIsEstimated = false
-                active.phaseBytesPerSecond = nil
-                active.phaseETASeconds = nil
-                active.progress = nil
-                active.downloadedBytes = 0
-                active.totalBytes = nil
-                try await jobs.update(active)
+                try await update(run) { job in
+                    job.beginPhase(.materializing)
+                    job.log("Materializing \(label) before upload to \(profile.name).")
+                }
                 let staging = FileManager.default.temporaryDirectory.appending(path: "lustre-materialized-\(UUID().uuidString)", directoryHint: .isDirectory)
                 defer { try? FileManager.default.removeItem(at: staging) }
                 let media = quality.mediaKind == .hls
                     ? try await hlsMaterializer(resolution, quality, staging, reportProgress)
                     : try await ytDlpMaterializer(resolution, quality, staging, reportProgress)
-                guard var uploading = try await jobs.job(id: id), uploading.status == .running else { return }
                 let size = (try? media.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
-                uploading.transferPhase = .uploading
-                uploading.phaseProgress = 0
-                uploading.phaseBytes = 0
-                uploading.phaseTotalBytes = size
-                uploading.phaseTotalIsEstimated = false
-                uploading.phaseBytesPerSecond = nil
-                uploading.phaseETASeconds = nil
-                uploading.progress = 0
-                uploading.downloadedBytes = 0
-                uploading.totalBytes = size
-                record(&uploading, level: .info, message: "Uploading \(quality.label) to \(profile.name).")
-                uploading.updatedAt = .now
-                try await jobs.update(uploading)
+                try await update(run) { job in
+                    job.beginPhase(.uploading, totalBytes: size)
+                    job.log("Uploading \(label) to \(profile.name).")
+                }
                 output = try await stagedRemoteUploader(resolution, quality, media, profile, password, reportProgress)
             } else if quality.mediaKind == .hls {
                 output = try await hlsMaterializer(resolution, quality, try downloadDirectory(for: current.destination), reportProgress)
             } else if quality.mediaKind == .ytDlp {
-                active.transferPhase = .materializing
-                active.phaseProgress = nil
-                active.phaseBytes = 0
-                active.phaseTotalBytes = nil
-                active.phaseTotalIsEstimated = false
-                active.phaseBytesPerSecond = nil
-                active.phaseETASeconds = nil
-                active.progress = nil
-                active.downloadedBytes = 0
-                active.totalBytes = nil
-                record(&active, level: .info, message: "Materializing media.")
-                active.updatedAt = .now
-                try await jobs.update(active)
+                try await update(run) { job in
+                    job.beginPhase(.materializing)
+                    job.log("Materializing media.")
+                }
                 output = try await ytDlpMaterializer(resolution, quality, try downloadDirectory(for: current.destination), reportProgress)
             } else if let profileID = RemoteDestination.webDAVProfileID(from: current.destination) {
                 guard let profile = await destinationProfiles.profile(id: profileID) else { throw RemoteDestinationError.notFound }
                 guard let password = try destinationSecrets.password(for: profileID), !password.isEmpty else {
                     throw RemoteDestinationError.missingCredentials
                 }
-                record(&active, level: .info, message: "Streaming \(quality.label) to \(profile.name).")
-                try await jobs.update(active)
+                try await update(run) { $0.log("Streaming \(label) to \(profile.name).") }
                 output = try await remoteDownloader(resolution, quality, profile, password, reportProgress)
             } else if let stagingToken = quality.cloudStagingToken, let cloudStagingTransfer {
-                record(&active, level: .info, message: "Staging \(quality.label) in Lustre Cloud.")
-                active.transferPhase = .cloudStaging
-                active.updatedAt = .now
-                try await jobs.update(active)
-                let stageUpdate: @Sendable (UUID?) async -> Void = { [weak self] stageID in
-                    await self?.setCloudStageID(stageID, for: id, taskID: taskID)
+                try await update(run) { job in
+                    job.beginPhase(.cloudStaging)
+                    job.log("Staging \(label) in Lustre Cloud.")
+                }
+                let stageUpdate: @Sendable (UUID?) async -> Void = { [jobs] stageID in
+                    _ = try? await jobs.update(run) { $0.cloudStageID = stageID }
                 }
                 do {
                     output = try await cloudStagingTransfer(current.cloudStageID, stagingToken, try downloadDirectory(for: current.destination), stageUpdate, reportProgress)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
-                    await setCloudStageID(nil, for: id, taskID: taskID)
-                    if var fallback = try await jobs.job(id: id), fallback.status == .running {
-                        record(&fallback, level: .info, message: "Cloud staging unavailable; downloading locally.")
-                        fallback.transferPhase = .downloading
-                        fallback.updatedAt = .now
-                        try await jobs.update(fallback)
+                    try await update(run) { job in
+                        job.cloudStageID = nil
+                        job.beginPhase(.downloading)
+                        job.log("Cloud staging unavailable; downloading locally.")
                     }
                     output = try await progressDownloader(resolution, quality, try downloadDirectory(for: current.destination), reportProgress)
                 }
@@ -773,9 +716,8 @@ public actor AgentService {
                    quality.mediaKind == .direct {
                     let probeURL = quality.url
                     let probeProvider = resolution.provider
-                    let workerEvent: @Sendable (String) async -> Void = { [weak self] message in
-                        guard let self else { return }
-                        await self.recordWorkerEvent(message, for: id, taskID: taskID)
+                    let workerEvent: @Sendable (String) async -> Void = { [jobs] message in
+                        _ = try? await jobs.update(run) { $0.log(message) }
                     }
                     let rangeProbe: @Sendable (Bool) async -> Void = { [weak self] supportsRanges in
                         guard let self else { return }
@@ -795,86 +737,24 @@ public actor AgentService {
                         onWorkerEvent: workerEvent,
                         onRangeProbe: rangeProbe
                     )
-                    if var storing = try await jobs.job(id: id), storing.status == .running {
-                        storing.resumeState = resume
-                        storing.updatedAt = .now
-                        try? await jobs.update(storing)
-                    }
+                    try await update(run) { $0.resumeState = resume }
                     output = downloaded
                 } else {
                     output = try await progressDownloader(resolution, quality, downloadDirectory, reportProgress)
                 }
             }
 
-            guard !Task.isCancelled,
-                  ownsDownload(id, taskID: taskID),
-                  var completed = try await jobs.job(id: id),
-                  completed.status == .running else { return }
-            completed.status = .completed
-            completed.progress = 1
-            completed.assistedResolution = nil
-            completed.cloudStageID = nil
-            completed.completionArtifact = completionArtifact(output: output, destination: completed.destination)
-            completed.phaseBytesPerSecond = nil
-            completed.phaseETASeconds = nil
-            record(&completed, level: .info, message: "Completed: \(output.lastPathComponent)")
-            completed.updatedAt = .now
-            try await jobs.update(completed)
-            assistedResolutionFallbackIDs.remove(id)
-        } catch is CancellationError {
-            // Pause and cancel persist their state before cancelling the active task.
-        } catch {
-            if await retryWithoutAssistedMedia(id: id, taskID: taskID) { return }
-            do {
-                guard ownsDownload(id, taskID: taskID),
-                      var failed = try await jobs.job(id: id), failed.status == .running else { return }
-                failed.status = .failed
-                record(&failed, level: .error, message: "Download failed: \(error.localizedDescription)")
-                failed.updatedAt = .now
-                try await jobs.update(failed)
-            } catch {
-                // The job store is the source of truth; there is no secondary error channel here.
+            let artifact = completionArtifact(output: output, destination: current.destination)
+            try await update(run) { job in
+                job.status = .completed
+                job.progress = 1
+                job.assistedResolution = nil
+                job.cloudStageID = nil
+                job.completionArtifact = artifact
+                job.phaseBytesPerSecond = nil
+                job.phaseETASeconds = nil
+                job.log("Completed: \(artifact.filename)")
             }
-        }
-    }
-
-    /// An app-provided assisted media URL can expire between extraction and transfer.
-    /// Give that job one fresh generic resolution instead of failing outright.
-    private func retryWithoutAssistedMedia(id: UUID, taskID: UUID?) async -> Bool {
-        guard !Task.isCancelled,
-              ownsDownload(id, taskID: taskID),
-              !assistedResolutionFallbackIDs.contains(id),
-              var job = try? await jobs.job(id: id),
-              job.status == .running,
-              job.assistedResolution != nil else { return false }
-
-        assistedResolutionFallbackIDs.insert(id)
-        job.assistedResolution = nil
-        job.status = .queued
-        job.message = "Assisted media expired or was rejected; re-resolving source page."
-        job.progress = nil
-        job.downloadedBytes = 0
-        job.totalBytes = nil
-        job.transferPhase = nil
-        job.phaseProgress = nil
-        job.phaseBytes = nil
-        job.phaseTotalBytes = nil
-        job.phaseTotalIsEstimated = false
-        job.phaseBytesPerSecond = nil
-        job.phaseETASeconds = nil
-        job.cloudStageID = nil
-        job.resumeState = nil
-        record(&job, level: .info, message: "Assisted media expired or was rejected; re-resolving source page.")
-        job.updatedAt = .now
-        try? await jobs.update(job)
-        return true
-    }
-
-    private func setCloudStageID(_ stageID: UUID?, for id: UUID, taskID: UUID?) async {
-        guard ownsDownload(id, taskID: taskID), var job = try? await jobs.job(id: id), job.status == .running else { return }
-        job.cloudStageID = stageID
-        job.updatedAt = .now
-        try? await jobs.update(job)
     }
 
     private func enqueueDownload(_ id: UUID) async {
@@ -891,104 +771,31 @@ public actor AgentService {
         let token = UUID()
         let task = Task { [weak self] in
             guard let self else { return }
-            await self.processQueuedJob(id: id, taskID: token)
-            await self.finishDownload(id: id, taskID: token)
+            await self.processQueuedJob(id: id)
+            await self.finishDownload(id: id, token: token)
         }
         activeDownloadTasks[id] = ActiveDownload(token: token, task: task)
     }
 
-    private func finishDownload(id: UUID, taskID: UUID) async {
-        guard activeDownloadTasks[id]?.token == taskID else { return }
+    private func finishDownload(id: UUID, token: UUID) async {
+        guard activeDownloadTasks[id]?.token == token else { return }
         activeDownloadTasks[id] = nil
-        lastProgressUpdates[id] = nil
         await scheduleQueuedDownloads()
     }
 
     private func scheduleQueuedDownloads() async {
         guard automaticallyStartsDownloads,
               activeDownloadTasks.count < maximumConcurrentDownloads,
-              let allJobs = try? await jobs.allJobs() else { return }
-        let queued = allJobs
-            .filter { $0.status == .queued && activeDownloadTasks[$0.id] == nil }
-            .sorted(by: queueOrder)
-        for job in queued where activeDownloadTasks.count < maximumConcurrentDownloads {
+              let queued = try? await jobs.queuedJobs() else { return }
+        for job in queued where activeDownloadTasks[job.id] == nil && activeDownloadTasks.count < maximumConcurrentDownloads {
             startDownload(job.id)
         }
     }
 
-    private func queueOrder(_ left: DownloadJob, _ right: DownloadJob) -> Bool {
-        if left.queuePriority != right.queuePriority {
-            return (left.queuePriority ?? Int.max) < (right.queuePriority ?? Int.max)
-        }
-        if left.createdAt != right.createdAt { return left.createdAt < right.createdAt }
-        return left.id.uuidString < right.id.uuidString
-    }
-
-    private func ownsDownload(_ id: UUID, taskID: UUID?) -> Bool {
-        guard let taskID else { return true }
-        return activeDownloadTasks[id]?.token == taskID
-    }
-
-    private func updateProgress(_ progress: DownloadProgress, for id: UUID, taskID: UUID?) async {
-        guard ownsDownload(id, taskID: taskID),
-              var job = try? await jobs.job(id: id),
-              job.status == .running else { return }
-        if job.transferPhase == .uploading,
-           progress.phase == .materializing || progress.phase == .postProcessing { return }
-        let now = Date()
-        let phase = progress.phase
-        let fraction = progress.fraction
-        let meaningful = lastProgressUpdates[id].map { last in
-            last.phase != phase ||
-            progress.bytesWritten < last.bytesWritten ||
-            last.totalBytes == nil && progress.totalBytes != nil ||
-            last.totalIsEstimated && !progress.totalIsEstimated ||
-            last.totalBytes != progress.totalBytes ||
-            last.fraction != 1 && fraction == 1 ||
-            job.transferPhase != phase
-        } ?? true
-        if !meaningful,
-           let last = lastProgressUpdates[id],
-           progress.bytesWritten >= last.bytesWritten,
-           progress.bytesWritten - last.bytesWritten < 512 * 1_024,
-           now.timeIntervalSince(last.timestamp) < 0.5,
-           fraction != 1 {
-            return
-        }
-        lastProgressUpdates[id] = LastProgressUpdate(phase: phase, bytesWritten: progress.bytesWritten, totalBytes: progress.totalBytes, totalIsEstimated: progress.totalIsEstimated, fraction: fraction, timestamp: now)
-        job.progress = fraction
-        job.downloadedBytes = progress.bytesWritten
-        job.totalBytes = progress.totalBytes
-        job.transferPhase = progress.phase ?? job.transferPhase
-        job.phaseProgress = fraction
-        job.phaseBytes = progress.bytesWritten
-        job.phaseTotalBytes = progress.totalBytes
-        job.phaseTotalIsEstimated = progress.totalIsEstimated
-        job.phaseBytesPerSecond = progress.bytesPerSecond
-        job.phaseETASeconds = progress.etaSeconds
-        if phase == .materializing && job.transferPhase != .materializing {
-            record(&job, level: .info, message: "Materializing media.")
-        } else if phase == .postProcessing && job.transferPhase != .postProcessing {
-            record(&job, level: .info, message: "Merging video and audio.")
-        }
-        job.updatedAt = now
-        try? await jobs.update(job)
-    }
-
     private func recoverDurableJobs() async {
-        do {
-            for var job in try await jobs.allJobs() where job.status == .running {
-                job.status = .queued
-                record(&job, level: .info, message: "Requeued after agent restart.")
-                job.updatedAt = .now
-                try await jobs.update(job)
-            }
-            if automaticallyStartsDownloads {
-                await scheduleQueuedDownloads()
-            }
-        } catch {
-            // Jobs remain durable; a later agent start can retry recovery.
-        }
+        // Jobs are durable: when recovery fails, the next agent start tries again.
+        try? await jobs.requeueInterrupted()
+        await scheduleQueuedDownloads()
     }
 
     private func extractionForJob(_ job: DownloadJob) async throws -> ExtractionResult {
@@ -1133,22 +940,6 @@ public actor AgentService {
     private func downloadDirectory(for destination: String) throws -> URL {
         if destination == "local" { return downloadsDirectory }
         return URL(fileURLWithPath: destination)
-    }
-
-    private func record(_ job: inout DownloadJob, level: JobLogEntry.Level, message: String) {
-        job.message = message
-        var logs = job.logs ?? []
-        logs.append(JobLogEntry(level: level, message: message))
-        job.logs = Array(logs.suffix(200))
-    }
-
-    private func recordWorkerEvent(_ message: String, for id: UUID, taskID: UUID?) async {
-        guard ownsDownload(id, taskID: taskID),
-              var job = try? await jobs.job(id: id),
-              job.status == .running else { return }
-        record(&job, level: .info, message: message)
-        job.updatedAt = .now
-        try? await jobs.update(job)
     }
 
     static func downloadToLocalDirectory(

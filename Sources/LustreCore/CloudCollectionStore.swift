@@ -1,4 +1,3 @@
-import CSQLite
 import Foundation
 
 public struct CloudWatchlistItem: Codable, Equatable, Identifiable, Sendable {
@@ -98,7 +97,7 @@ public struct CloudCollectionChange: Codable, Equatable, Sendable {
 }
 
 public actor CloudCollectionStore {
-    private let handle: CloudCollectionSQLiteHandle
+    private let database: SQLiteDatabase
     private let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -120,24 +119,13 @@ public actor CloudCollectionStore {
     }()
 
     public init(databaseURL: URL) throws {
-        try FileManager.default.createDirectory(at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        var database: OpaquePointer?
-        guard sqlite3_open_v2(databaseURL.path, &database, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
-            throw JobStoreError.sqlite("Unable to open the collections database.")
-        }
-        self.handle = CloudCollectionSQLiteHandle(database)
-        var schemaError: UnsafeMutablePointer<CChar>?
-        let schema = """
+        database = try SQLiteDatabase(url: databaseURL, schema: """
         CREATE TABLE IF NOT EXISTS cloud_collection_state (id INTEGER PRIMARY KEY CHECK (id = 1), cursor INTEGER NOT NULL DEFAULT 0);
         INSERT OR IGNORE INTO cloud_collection_state (id, cursor) VALUES (1, 0);
         CREATE TABLE IF NOT EXISTS cloud_watchlist_items (source_url TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL, updated_at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS cloud_library_items (source_url TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL, updated_at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS cloud_collection_outbox (id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, source_url TEXT NOT NULL, payload BLOB NOT NULL, created_at REAL NOT NULL);
-        """
-        guard sqlite3_exec(database, schema, nil, nil, &schemaError) == SQLITE_OK else {
-            defer { sqlite3_free(schemaError) }
-            throw JobStoreError.sqlite(schemaError.map { String(cString: $0) } ?? "Unable to create the collections tables.")
-        }
+        """)
     }
 
     public func snapshot() throws -> CloudCollectionSnapshot {
@@ -150,15 +138,10 @@ public actor CloudCollectionStore {
     }
 
     public func pendingMutations(limit: Int = 100) throws -> [CloudCollectionMutation] {
-        let statement = try prepare("SELECT payload FROM cloud_collection_outbox ORDER BY created_at ASC LIMIT ?")
-        defer { sqlite3_finalize(statement) }
-        sqlite3_bind_int(statement, 1, Int32(min(max(limit, 1), 100)))
-        var values: [CloudCollectionMutation] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let bytes = sqlite3_column_blob(statement, 0) else { continue }
-            values.append(try decoder.decode(CloudCollectionMutation.self, from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))))
-        }
-        return values
+        try database.query(
+            "SELECT payload FROM cloud_collection_outbox ORDER BY created_at ASC LIMIT ?",
+            .integer(Int64(min(max(limit, 1), 100)))
+        ) { try decoder.decode(CloudCollectionMutation.self, from: $0.blob(0)) }
     }
 
     public func saveWatchlist(_ item: CloudWatchlistItem, queue: Bool = true) throws {
@@ -208,8 +191,7 @@ public actor CloudCollectionStore {
     }
 
     public func apply(changes: [CloudCollectionChange], acknowledgedMutationIDs: [UUID], cursor: Int64) throws {
-        try execute("BEGIN IMMEDIATE")
-        do {
+        try database.transaction {
             for change in changes {
                 let sourceURL = try decoder.decode(ChangeSource.self, from: change.payload).sourcePageURL
                 if change.entityType == "watchlist" {
@@ -222,19 +204,7 @@ public actor CloudCollectionStore {
                 }
             }
             for id in acknowledgedMutationIDs { try deleteMutation(id) }
-            let statement = try prepare("UPDATE cloud_collection_state SET cursor = ? WHERE id = 1")
-            sqlite3_bind_int64(statement, 1, cursor)
-            do {
-                try step(statement)
-            } catch {
-                sqlite3_finalize(statement)
-                throw error
-            }
-            sqlite3_finalize(statement)
-            try execute("COMMIT")
-        } catch {
-            try? execute("ROLLBACK")
-            throw error
+            try database.execute("UPDATE cloud_collection_state SET cursor = ? WHERE id = 1", .integer(cursor))
         }
     }
 
@@ -242,98 +212,43 @@ public actor CloudCollectionStore {
 
     private func enqueue(kind: String, sourceURL: URL, payload: [String: JSONValue]) throws {
         let mutation = CloudCollectionMutation(id: UUID(), kind: kind, sourcePageURL: sourceURL, payload: payload)
-        let data = try encoder.encode(mutation)
-        let statement = try prepare("INSERT INTO cloud_collection_outbox (id, kind, source_url, payload, created_at) VALUES (?, ?, ?, ?, ?)")
-        defer { sqlite3_finalize(statement) }
-        bind(mutation.id.uuidString.lowercased(), statement, 1)
-        bind(kind, statement, 2)
-        bind(sourceURL.absoluteString, statement, 3)
-        bind(data, statement, 4)
-        sqlite3_bind_double(statement, 5, Date.now.timeIntervalSince1970)
-        try step(statement)
+        try database.execute(
+            "INSERT INTO cloud_collection_outbox (id, kind, source_url, payload, created_at) VALUES (?, ?, ?, ?, ?)",
+            .text(mutation.id.uuidString.lowercased()), .text(kind), .text(sourceURL.absoluteString),
+            .blob(try encoder.encode(mutation)), .real(Date.now.timeIntervalSince1970)
+        )
     }
 
     private func upsert<T: Encodable>(_ value: T, sourceURL: URL, table: String, updatedAt: Date) throws {
-        let statement = try prepare("INSERT INTO \(table) (source_url, payload, updated_at) VALUES (?, ?, ?) ON CONFLICT(source_url) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at")
-        defer { sqlite3_finalize(statement) }
-        bind(sourceURL.absoluteString, statement, 1)
-        bind(try encoder.encode(value), statement, 2)
-        sqlite3_bind_double(statement, 3, updatedAt.timeIntervalSince1970)
-        try step(statement)
+        try database.execute(
+            "INSERT INTO \(table) (source_url, payload, updated_at) VALUES (?, ?, ?) ON CONFLICT(source_url) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at",
+            .text(sourceURL.absoluteString), .blob(try encoder.encode(value)), .real(updatedAt.timeIntervalSince1970)
+        )
     }
 
     private func row<T: Decodable>(sourceURL: URL, table: String) throws -> T? {
-        let statement = try prepare("SELECT payload FROM \(table) WHERE source_url = ?")
-        defer { sqlite3_finalize(statement) }
-        bind(sourceURL.absoluteString, statement, 1)
-        guard sqlite3_step(statement) == SQLITE_ROW, let bytes = sqlite3_column_blob(statement, 0) else { return nil }
-        return try decoder.decode(T.self, from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0))))
+        try database.query("SELECT payload FROM \(table) WHERE source_url = ?", .text(sourceURL.absoluteString)) {
+            try decoder.decode(T.self, from: $0.blob(0))
+        }.first
     }
 
     private func rows<T: Decodable>(table: String, as: T.Type) throws -> [T] {
-        let statement = try prepare("SELECT payload FROM \(table)")
-        defer { sqlite3_finalize(statement) }
-        var values: [T] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let bytes = sqlite3_column_blob(statement, 0) else { continue }
-            values.append(try decoder.decode(T.self, from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))))
-        }
-        return values
+        try database.query("SELECT payload FROM \(table)") { try decoder.decode(T.self, from: $0.blob(0)) }
     }
 
     private func remove(sourceURL: URL, table: String) throws {
-        let statement = try prepare("DELETE FROM \(table) WHERE source_url = ?")
-        defer { sqlite3_finalize(statement) }
-        bind(sourceURL.absoluteString, statement, 1)
-        try step(statement)
+        try database.execute("DELETE FROM \(table) WHERE source_url = ?", .text(sourceURL.absoluteString))
     }
 
     private func deleteMutation(_ id: UUID) throws {
-        let statement = try prepare("DELETE FROM cloud_collection_outbox WHERE id = ?")
-        defer { sqlite3_finalize(statement) }
-        bind(id.uuidString.lowercased(), statement, 1)
-        try step(statement)
+        try database.execute("DELETE FROM cloud_collection_outbox WHERE id = ?", .text(id.uuidString.lowercased()))
     }
 
     private func cursor() throws -> Int64 {
-        let statement = try prepare("SELECT cursor FROM cloud_collection_state WHERE id = 1")
-        defer { sqlite3_finalize(statement) }
-        return sqlite3_step(statement) == SQLITE_ROW ? sqlite3_column_int64(statement, 0) : 0
+        try database.query("SELECT cursor FROM cloud_collection_state WHERE id = 1") { $0.integer(0) }.first ?? 0
     }
 
     private func pendingCount() throws -> Int {
-        let statement = try prepare("SELECT COUNT(*) FROM cloud_collection_outbox")
-        defer { sqlite3_finalize(statement) }
-        return sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int(statement, 0)) : 0
+        Int(try database.query("SELECT COUNT(*) FROM cloud_collection_outbox") { $0.integer(0) }.first ?? 0)
     }
-
-    private func execute(_ sql: String) throws {
-        var error: UnsafeMutablePointer<CChar>?
-        guard sqlite3_exec(handle.database, sql, nil, nil, &error) == SQLITE_OK else {
-            defer { sqlite3_free(error) }
-            throw JobStoreError.sqlite(error.map { String(cString: $0) } ?? "SQLite collection operation failed.")
-        }
-    }
-
-    private func prepare(_ sql: String) throws -> OpaquePointer? {
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(handle.database, sql, -1, &statement, nil) == SQLITE_OK else {
-            throw JobStoreError.sqlite(handle.database.map { String(cString: sqlite3_errmsg($0)) } ?? "SQLite collection prepare failed.")
-        }
-        return statement
-    }
-
-    private func bind(_ value: String, _ statement: OpaquePointer?, _ index: Int32) { sqlite3_bind_text(statement, index, value, -1, sqliteCollectionTransient) }
-    private func bind(_ value: Data, _ statement: OpaquePointer?, _ index: Int32) { _ = value.withUnsafeBytes { sqlite3_bind_blob(statement, index, $0.baseAddress, Int32(value.count), sqliteCollectionTransient) } }
-    private func step(_ statement: OpaquePointer?) throws {
-        guard sqlite3_step(statement) == SQLITE_DONE else { throw JobStoreError.sqlite(handle.database.map { String(cString: sqlite3_errmsg($0)) } ?? "SQLite collection write failed.") }
-    }
-}
-
-private let sqliteCollectionTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-
-private final class CloudCollectionSQLiteHandle: @unchecked Sendable {
-    let database: OpaquePointer?
-    init(_ database: OpaquePointer?) { self.database = database }
-    deinit { sqlite3_close(database) }
 }

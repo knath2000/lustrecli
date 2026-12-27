@@ -365,6 +365,40 @@ public struct DownloadJob: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+package extension DownloadJob {
+    /// Adds a log entry and shows it as the job's current message.
+    mutating func log(_ message: String, level: JobLogEntry.Level = .info) {
+        self.message = message
+        logs = ((logs ?? []) + [JobLogEntry(level: level, message: message)]).suffix(200)
+    }
+
+    /// Enters a transfer phase with its counters cleared.
+    mutating func beginPhase(_ phase: TransferPhase?, totalBytes: Int64? = nil) {
+        transferPhase = phase
+        apply(DownloadProgress(bytesWritten: 0, totalBytes: totalBytes))
+    }
+
+    /// Copies transfer counters onto the job, logging a move into a phase the user should notice.
+    mutating func apply(_ progress: DownloadProgress) {
+        // Late reports from local preparation must not move an upload backwards.
+        if transferPhase == .uploading, progress.phase == .materializing || progress.phase == .postProcessing { return }
+        if let phase = progress.phase, phase != transferPhase {
+            transferPhase = phase
+            if phase == .materializing { log("Materializing media.") }
+            if phase == .postProcessing { log("Merging video and audio.") }
+        }
+        self.progress = progress.fraction
+        downloadedBytes = progress.bytesWritten
+        totalBytes = progress.totalBytes
+        phaseProgress = progress.fraction
+        phaseBytes = progress.bytesWritten
+        phaseTotalBytes = progress.totalBytes
+        phaseTotalIsEstimated = progress.totalIsEstimated
+        phaseBytesPerSecond = progress.bytesPerSecond
+        phaseETASeconds = progress.etaSeconds
+    }
+}
+
 public struct ExtractionResult: Codable, Equatable, Sendable {
     public let sourcePageURL: URL
     public let isDirectMedia: Bool
