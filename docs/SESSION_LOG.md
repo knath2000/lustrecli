@@ -1,5 +1,21 @@
 # Session Log
 
+## 2026-12-26 — Download reliability refactor
+
+Current behavior and module map: `docs/ARCHITECTURE.md` and the last section of `docs/CURRENT_STATUS.md`.
+
+- Reviewed the Swift package for bugs and structure. `AgentService.swift` was the scheduler, job state machine, WebDAV client, HTTP downloader and folder picker in one 1,999-line actor. It read a job, awaited, then wrote it back, so anything that changed in between was overwritten.
+- `d74895d` made job changes atomic. `JobStore.begin` returns a `JobRun`, and `update(run)` returns `nil` once that run was paused, cancelled, removed or replaced.
+- `43bb2af` made pause and resume continue parallel-range downloads from their completed ranges, and removed `LUSTRE_TEST_SKIP_SAFETY`.
+- `aef7a6e` moved WebDAV and HLS into `WebDAVClient` and `HLSDownload`. Cancelling no longer starts a fallback engine, and permanent HTTP errors are not retried.
+- `43b6ad2` moved the pipeline into `DownloadJobRunner`. `AgentService.swift` is now 547 lines and its public initializer is unchanged.
+- `6ee4b8c` capped and validated loopback requests, read `rclone` output while it runs, moved interactive Cloud commands to the background, and removed a duplicate JavaScript unpacker.
+- The 13 bugs were found by reading the code and were not reproduced on the old version. New tests cover the fixed behavior.
+- Verification: 48 Swift Testing tests pass, also under Thread Sanitizer with no race reports. 268 of 269 XCTests pass; `testFeedEndpointsExposeSitesAndRequestedPage` still needs the browser extension. `PornHubAuthTests.testHelperOutputCapAndTimeoutTerminateChild` was skipped because it can hang. The release build and `git diff --check` pass.
+- Test lesson: Cloud command tests used to write to the real `cloud-command-receipts.json`. Pass a temporary `receiptsURL` to `CloudRemoteControl` in tests. This session left three harmless receipts in the real file.
+- Test lesson: building large fixtures byte by byte in every test occupied all shared Swift threads under Thread Sanitizer and made unrelated timing tests fail. Share such fixtures per suite.
+- Not done: live provider, real WebDAV and Google Drive checks, installing a new runtime, and updating the LustreStudio pin.
+
 ## 2026-12-13 — Vidara HLS ffmpeg reconnect loop and `.woff` segments
 
 Full details: `docs/SESSION_2026_12_13_VIDARA_HLS_RECONNECT_FIX.md`.

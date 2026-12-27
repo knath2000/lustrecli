@@ -218,7 +218,7 @@ Real-account/manual checks that cannot be replaced by fixtures:
 
 ## Download reliability refactor (2026-12-26, not yet released)
 
-On branch `refactor/download-runs`. HTTP and Cloud payloads are unchanged, apart from `413` for oversized loopback requests. The installed runtime does not include this work.
+Merged to `main` from `refactor/download-runs`. LustreStudio's `LUSTRECLI_REVISION` still pins `c63e7ab`, so its DMG script needs this checkout at that commit until the pin is updated. HTTP and Cloud payloads are unchanged, apart from `413` for oversized loopback requests. The installed runtime does not include this work.
 
 - Job changes are atomic and belong to a run, so progress can no longer undo a pause or cancel, and startup recovery cannot requeue a running job.
 - Pause and resume continue parallel-range downloads from their completed ranges. Final sizes and returned ranges are checked. Weak ETags are no longer sent in `If-Range`.
