@@ -146,7 +146,7 @@ final class CloudRemoteControlFeedPageTests: XCTestCase {
         _ = await control.heartbeatPayload()
         for _ in 0..<100 {
             if await opens.count == 1 { break }
-            await Task.yield()
+            try await Task.sleep(for: .milliseconds(10))
         }
         let openCount = await opens.count
         XCTAssertEqual(openCount, 1)

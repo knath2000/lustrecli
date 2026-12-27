@@ -13,6 +13,7 @@ struct LustreAgentMain {
                 return
             }
             try AgentPaths.prepare()
+            PartialDownload.removeExpired()
             let browserCapture = AllPornStreamCaptureCoordinator()
             try await browserCapture.start()
             let pornHubCookieStore = KeychainPornHubCookieStore()

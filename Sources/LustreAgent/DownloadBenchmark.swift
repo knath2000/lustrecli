@@ -53,15 +53,11 @@ public enum DownloadBenchmark {
     }
 
     private static func runTrial(url: URL, concurrency: Int) async throws -> DownloadBenchmarkReport.TrialSample {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpMaximumConnectionsPerHost = max(concurrency, 4)
-        let delegate = AgentDownloadRedirectDelegate()
-        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        let source = MediaSource(url: url, headers: ["Range": "bytes=0-"])
+        let session = source.makeSession(maxConnections: max(concurrency, 4))
         defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: url)
-        request.setValue("bytes=0-", forHTTPHeaderField: "Range")
         let started = Date()
-        let (bytes, _) = try await session.bytes(for: request)
+        let (bytes, _) = try await source.open(using: session)
         var totalWritten: Int64 = 0
         var buffer = Data()
         buffer.reserveCapacity(64 * 1024)
@@ -97,27 +93,11 @@ public enum DownloadBenchmark {
     /// full provider resolution.
     private static func runRangeTrial(url: URL, concurrency: Int, ranges: Int) async throws -> DownloadBenchmarkReport.TrialSample {
         let directory = FileManager.default.temporaryDirectory.appending(path: "lustre-bench-\(UUID().uuidString)", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let destination = directory.appending(path: "bench-\(UUID().uuidString).bin")
         let started = Date()
-        let request = ParallelRangeRequest(
-            jobID: UUID(),
-            sourcePageURL: url,
-            title: "Benchmark",
-            mediaURL: url,
-            headers: [:],
-            destinationDirectory: directory,
-            destinationFilename: destination,
-            maxStreams: ranges,
-            chunkSize: 8 * 1_024 * 1_024,
-            resumeState: nil,
-            onProgress: { _ in },
-            onWorkerEvent: { _ in }
-        )
-        let result = try await ParallelRangeDownloader.download(request)
+        let file = try await ParallelRangeDownloader(source: MediaSource(url: url), directory: directory, maxStreams: ranges).download()
         let duration = Date().timeIntervalSince(started)
-        let bytes = Int64((try? result.destination.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        let bytes = try file.fileSize() ?? 0
         let mbps = duration > 0 ? Double(bytes) / duration / 1_048_576.0 : 0
         return DownloadBenchmarkReport.TrialSample(
             durationMillis: duration * 1000,

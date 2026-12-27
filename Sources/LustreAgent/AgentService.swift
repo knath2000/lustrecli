@@ -74,8 +74,7 @@ public actor AgentService {
     private let defaultDownloadsDirectory: URL
     private let localDownloadConfigurationURL: URL?
     private let automaticallyStartsDownloads: Bool
-    private let progressDownloader: ProgressDownloader
-    private let usesDefaultProgressDownloader: Bool
+    private let progressDownloader: ProgressDownloader?
     private let remoteDownloader: RemoteProgressDownloader
     private let hlsMaterializer: HLSMaterializer
     private let pornHubResolver: PornHubResolver
@@ -138,15 +137,12 @@ public actor AgentService {
         self.automaticallyStartsDownloads = automaticallyStartsDownloads
         if let progressDownloader {
             self.progressDownloader = progressDownloader
-            self.usesDefaultProgressDownloader = false
         } else if let downloader {
             self.progressDownloader = { resolution, quality, directory, _ in
                 try await downloader(resolution, quality, directory)
             }
-            self.usesDefaultProgressDownloader = false
         } else {
-            self.progressDownloader = AgentService.downloadToLocalDirectory
-            self.usesDefaultProgressDownloader = true
+            self.progressDownloader = nil
         }
         self.destinationProfiles = try destinationProfiles ?? RemoteDestinationProfileStore(fileURL: AgentPaths.remoteDestinations)
         self.googleDriveProfiles = try googleDriveProfiles ?? GoogleDriveDestinationStore(fileURL: AgentPaths.googleDriveDestinations)
@@ -192,7 +188,9 @@ public actor AgentService {
         self.allPornStreamCapture = allPornStreamCapture
         self.allPornStreamHTML = allPornStreamHTML
         self.providerCDNRegistry = providerCDNRegistry ?? ProviderCDNRegistry(fileURL: AgentPaths.providerCDNObservations)
-        self.mediaProbe = mediaProbe ?? AgentService.probeDirectMedia
+        self.mediaProbe = mediaProbe ?? { quality in
+            quality.mediaKind == .direct ? await MediaSource(quality).isReachable() : false
+        }
         self.cloudExtractor = cloudExtractor
         self.cloudStagingTransfer = cloudStagingTransfer
         self.pornHubResolver = pornHubResolver ?? { source in
@@ -537,7 +535,7 @@ public actor AgentService {
     public func removeJob(id: UUID) async throws {
         try await jobs.delete(id: id)
         activeDownloadTasks.removeValue(forKey: id)?.task.cancel()
-        ParallelRangeDownloader.removePartials(for: id)
+        PartialDownload.remove(for: id)
         await scheduleQueuedDownloads()
     }
 
@@ -642,7 +640,7 @@ public actor AgentService {
                 let media: URL
                 switch quality.mediaKind {
                 case .direct:
-                    media = try await progressDownloader(resolution, quality, staging, reportProgress)
+                    media = try await downloadDirect(resolution, quality, to: staging, onProgress: reportProgress)
                 case .hls:
                     media = try await hlsMaterializer(resolution, quality, staging, reportProgress)
                 case .ytDlp:
@@ -707,41 +705,10 @@ public actor AgentService {
                         job.beginPhase(.downloading)
                         job.log("Cloud staging unavailable; downloading locally.")
                     }
-                    output = try await progressDownloader(resolution, quality, try downloadDirectory(for: current.destination), reportProgress)
+                    output = try await downloadDirect(resolution, quality, to: try downloadDirectory(for: current.destination), run: run, onProgress: reportProgress)
                 }
             } else {
-                let downloadDirectory = try downloadDirectory(for: current.destination)
-                if usesDefaultProgressDownloader,
-                   AgentConfiguration.load().downloadParallelRangeEnabled,
-                   quality.mediaKind == .direct {
-                    let probeURL = quality.url
-                    let probeProvider = resolution.provider
-                    let workerEvent: @Sendable (String) async -> Void = { [jobs] message in
-                        _ = try? await jobs.update(run) { $0.log(message) }
-                    }
-                    let rangeProbe: @Sendable (Bool) async -> Void = { [weak self] supportsRanges in
-                        guard let self else { return }
-                        await self.providerCDNRegistry.observeRangeSupport(
-                            url: probeURL,
-                            provider: probeProvider,
-                            supportsRanges: supportsRanges
-                        )
-                    }
-                    let (downloaded, resume) = try await AgentService.downloadWithResume(
-                        jobID: id,
-                        resolution: resolution,
-                        quality: quality,
-                        directory: downloadDirectory,
-                        resumeState: current.resumeState,
-                        onProgress: reportProgress,
-                        onWorkerEvent: workerEvent,
-                        onRangeProbe: rangeProbe
-                    )
-                    try await update(run) { $0.resumeState = resume }
-                    output = downloaded
-                } else {
-                    output = try await progressDownloader(resolution, quality, downloadDirectory, reportProgress)
-                }
+                output = try await downloadDirect(resolution, quality, to: try downloadDirectory(for: current.destination), run: run, onProgress: reportProgress)
             }
 
             let artifact = completionArtifact(output: output, destination: current.destination)
@@ -755,6 +722,29 @@ public actor AgentService {
                 job.phaseETASeconds = nil
                 job.log("Completed: \(artifact.filename)")
             }
+    }
+
+    /// Downloads direct media into a folder. With a run, an interrupted download can be continued.
+    private func downloadDirect(
+        _ resolution: ProviderResolution,
+        _ quality: ResolvedQuality,
+        to directory: URL,
+        run: JobRun? = nil,
+        onProgress: @escaping @Sendable (DownloadProgress) async -> Void
+    ) async throws -> URL {
+        if let progressDownloader {
+            return try await progressDownloader(resolution, quality, directory, onProgress)
+        }
+        var events = TransferEvents(onProgress: onProgress)
+        if let run {
+            events.onWorkerEvent = { [jobs] message in
+                _ = try? await jobs.update(run) { $0.log(message) }
+            }
+            events.onRangeProbe = { [providerCDNRegistry] supportsRanges in
+                await providerCDNRegistry.observeRangeSupport(url: quality.url, provider: resolution.provider, supportsRanges: supportsRanges)
+            }
+        }
+        return try await DirectMediaTransfer.download(quality, title: resolution.title, to: directory, jobID: run?.jobID, events: events)
     }
 
     private func enqueueDownload(_ id: UUID) async {
@@ -909,7 +899,7 @@ public actor AgentService {
             resolution = refreshedResolution
             quality = refreshedQuality
         }
-        throw DownloadError.invalidResponse
+        throw MediaTransferError.invalidResponse
     }
 
     private func completionArtifact(output: URL, destination: String) -> JobCompletionArtifact {
@@ -942,219 +932,6 @@ public actor AgentService {
         return URL(fileURLWithPath: destination)
     }
 
-    static func downloadToLocalDirectory(
-        resolution: ProviderResolution,
-        quality: ResolvedQuality,
-        directory: URL,
-        onProgress: @escaping @Sendable (DownloadProgress) async -> Void
-    ) async throws -> URL {
-        let destination = uniqueDestination(in: directory, title: resolution.title, mediaURL: quality.url)
-        let stubResume = DownloadResumeState()
-        let result = try await downloadToLocalDirectory(
-            resolution: resolution,
-            quality: quality,
-            destination: destination,
-            resumeState: stubResume,
-            onProgress: onProgress,
-            onWorkerEvent: { _ in }
-        )
-        return result
-    }
-
-    static func downloadToLocalDirectory(
-        resolution: ProviderResolution,
-        quality: ResolvedQuality,
-        destination: URL,
-        resumeState: DownloadResumeState?,
-        onProgress: @escaping @Sendable (DownloadProgress) async -> Void,
-        onWorkerEvent: @escaping @Sendable (String) async -> Void,
-        onRangeProbe: @escaping @Sendable (Bool) async -> Void = { _ in }
-    ) async throws -> URL {
-        guard URLSafetyPolicy.isAllowed(quality.url) else { throw DownloadError.invalidURL }
-        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-
-        if AgentConfiguration.load().downloadParallelRangeEnabled, quality.mediaKind == .direct {
-            let stubJobID = UUID()
-            let stubRequest = ParallelRangeRequest(
-                jobID: stubJobID,
-                sourcePageURL: resolution.sourcePageURL,
-                title: resolution.title,
-                mediaURL: quality.url,
-                headers: quality.headers,
-                destinationDirectory: destination.deletingLastPathComponent(),
-                destinationFilename: destination,
-                maxStreams: AgentConfiguration.load().downloadMaxStreamsPerJob,
-                chunkSize: 8 * 1_024 * 1_024,
-                resumeState: resumeState,
-                onProgress: onProgress,
-                onWorkerEvent: onWorkerEvent,
-                onRangeProbe: onRangeProbe
-            )
-            do {
-                let result = try await ParallelRangeDownloader.download(stubRequest)
-                return result.destination
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch let error as ParallelRangeDownloadError {
-                throw mapParallelRangeError(error)
-            } catch {
-                throw error
-            }
-        }
-
-        return try await singleStreamDownload(resolution: resolution, quality: quality, destination: destination, resumeState: resumeState, onProgress: onProgress, onWorkerEvent: onWorkerEvent)
-    }
-
-    static func downloadWithResume(
-        jobID: UUID,
-        resolution: ProviderResolution,
-        quality: ResolvedQuality,
-        directory: URL,
-        resumeState: DownloadResumeState?,
-        onProgress: @escaping @Sendable (DownloadProgress) async -> Void,
-        onWorkerEvent: @escaping @Sendable (String) async -> Void,
-        onRangeProbe: @escaping @Sendable (Bool) async -> Void = { _ in }
-    ) async throws -> (URL, DownloadResumeState) {
-        let destination = uniqueDestination(in: directory, title: resolution.title, mediaURL: quality.url)
-        let configuration = AgentConfiguration.load()
-        if configuration.downloadParallelRangeEnabled, quality.mediaKind == .direct {
-            let request = ParallelRangeRequest(
-                jobID: jobID,
-                sourcePageURL: resolution.sourcePageURL,
-                title: resolution.title,
-                mediaURL: quality.url,
-                headers: quality.headers,
-                destinationDirectory: directory,
-                destinationFilename: destination,
-                maxStreams: configuration.downloadMaxStreamsPerJob,
-                chunkSize: 8 * 1_024 * 1_024,
-                resumeState: resumeState,
-                onProgress: onProgress,
-                onWorkerEvent: onWorkerEvent,
-                onRangeProbe: onRangeProbe
-            )
-            do {
-                let result = try await ParallelRangeDownloader.download(request)
-                return (result.destination, result.resumeState)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch let error as ParallelRangeDownloadError {
-                throw mapParallelRangeError(error)
-            }
-        }
-        let url = try await singleStreamDownload(resolution: resolution, quality: quality, destination: destination, resumeState: resumeState, onProgress: onProgress, onWorkerEvent: onWorkerEvent)
-        let storedResume = DownloadResumeState(
-            byteOffset: (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0,
-            totalBytes: resumeState?.totalBytes,
-            etag: resumeState?.etag,
-            lastModified: resumeState?.lastModified,
-            startedAt: resumeState?.startedAt ?? .now,
-            rangesCompleted: []
-        )
-        return (url, storedResume)
-    }
-
-    private static func singleStreamDownload(
-        resolution: ProviderResolution,
-        quality: ResolvedQuality,
-        destination: URL,
-        resumeState: DownloadResumeState?,
-        onProgress: @escaping @Sendable (DownloadProgress) async -> Void,
-        onWorkerEvent: @escaping @Sendable (String) async -> Void
-    ) async throws -> URL {
-        guard URLSafetyPolicy.isAllowed(quality.url) else { throw DownloadError.invalidURL }
-        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        var request = URLRequest(url: quality.url)
-        request.timeoutInterval = 60
-        quality.headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
-        if requiresInitialRange(quality.url), request.value(forHTTPHeaderField: "Range") == nil {
-            request.setValue("bytes=0-", forHTTPHeaderField: "Range")
-        }
-
-        let redirectDelegate = AgentDownloadRedirectDelegate()
-        let session = URLSession(configuration: .ephemeral, delegate: redirectDelegate, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        let (bytes, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse,
-              URLSafetyPolicy.isAllowed(http.url ?? quality.url),
-              (200...299).contains(http.statusCode) else {
-            throw DownloadError.invalidResponse
-        }
-        let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-        guard contentType.hasPrefix("video/") || contentType.hasPrefix("audio/") || contentType.hasPrefix("application/octet-stream") else {
-            throw DownloadError.unexpectedContentType
-        }
-
-        let partial = destination.appendingPathExtension("part")
-        FileManager.default.createFile(atPath: partial.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: partial)
-        var totalWritten: Int64 = 0
-        var buffer = Data()
-        buffer.reserveCapacity(64 * 1_024)
-        let expectedTotal = expectedBytes(from: http)
-        defer {
-            try? handle.close()
-            if !FileManager.default.fileExists(atPath: destination.path) {
-                try? FileManager.default.removeItem(at: partial)
-            }
-        }
-
-        for try await byte in bytes {
-            if Task.isCancelled { throw CancellationError() }
-            buffer.append(byte)
-            if buffer.count >= 64 * 1_024 {
-                try handle.write(contentsOf: buffer)
-                totalWritten += Int64(buffer.count)
-                buffer.removeAll(keepingCapacity: true)
-                await onProgress(DownloadProgress(bytesWritten: totalWritten, totalBytes: expectedTotal))
-            }
-        }
-        if !buffer.isEmpty {
-            try handle.write(contentsOf: buffer)
-            totalWritten += Int64(buffer.count)
-            await onProgress(DownloadProgress(bytesWritten: totalWritten, totalBytes: expectedTotal))
-        }
-        guard totalWritten >= 1_024 else { throw DownloadError.responseTooSmall }
-        try handle.close()
-        try FileManager.default.moveItem(at: partial, to: destination)
-        await onWorkerEvent("Single-stream download completed.")
-        return destination
-    }
-
-    private static func mapParallelRangeError(_ error: ParallelRangeDownloadError) -> Error {
-        switch error {
-        case .invalidURL: DownloadError.invalidURL
-        case .invalidResponse: DownloadError.invalidResponse
-        case .unexpectedContentType: DownloadError.unexpectedContentType
-        case .responseTooSmall: DownloadError.responseTooSmall
-        case .rangeRejected, .rangesUnsupported, .ifRangeMismatch: error
-        }
-    }
-
-    private static func probeDirectMedia(_ quality: ResolvedQuality) async -> Bool {
-        guard quality.mediaKind == .direct, URLSafetyPolicy.isAllowed(quality.url) else { return false }
-        var request = URLRequest(url: quality.url)
-        request.timeoutInterval = 20
-        quality.headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
-        request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        let session = URLSession(configuration: .ephemeral, delegate: AgentDownloadRedirectDelegate(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        do {
-            let (_, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse,
-                  URLSafetyPolicy.isAllowed(http.url ?? quality.url),
-                  (200...299).contains(http.statusCode) else {
-                return false
-            }
-            let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-            return contentType.hasPrefix("video/")
-                || contentType.hasPrefix("audio/")
-                || contentType.hasPrefix("application/octet-stream")
-        } catch {
-            return false
-        }
-    }
-
     private static func uploadToWebDAV(
         resolution: ProviderResolution,
         quality: ResolvedQuality,
@@ -1162,24 +939,11 @@ public actor AgentService {
         password: String,
         onProgress: @escaping @Sendable (DownloadProgress) async -> Void
     ) async throws -> URL {
-        guard URLSafetyPolicy.isAllowed(quality.url) else { throw DownloadError.invalidURL }
-        var sourceRequest = URLRequest(url: quality.url)
-        sourceRequest.timeoutInterval = 60
-        quality.headers.forEach { sourceRequest.setValue($0.value, forHTTPHeaderField: $0.key) }
-        if requiresInitialRange(quality.url), sourceRequest.value(forHTTPHeaderField: "Range") == nil {
-            sourceRequest.setValue("bytes=0-", forHTTPHeaderField: "Range")
-        }
-
-        let sourceSession = URLSession(configuration: .ephemeral, delegate: AgentDownloadRedirectDelegate(), delegateQueue: nil)
+        let source = MediaSource(quality)
+        let sourceSession = source.makeSession()
         defer { sourceSession.invalidateAndCancel() }
-        let (bytes, response) = try await sourceSession.bytes(for: sourceRequest)
-        guard let http = response as? HTTPURLResponse,
-              URLSafetyPolicy.isAllowed(http.url ?? quality.url),
-              (200...299).contains(http.statusCode) else {
-            throw DownloadError.invalidResponse
-        }
-        try validateMediaResponse(http)
-        guard let expectedTotal = expectedBytes(from: http) else {
+        let (bytes, response) = try await source.open(using: sourceSession)
+        guard let expectedTotal = response.mediaLength else {
             return try await uploadStagedSourceToWebDAV(
                 resolution: resolution,
                 quality: quality,
@@ -1189,7 +953,7 @@ public actor AgentService {
             )
         }
 
-        let filename = remoteFilename(title: resolution.title, mediaURL: quality.url)
+        let filename = FilenamePolicy.remoteFilename(title: resolution.title, mediaURL: quality.url)
         let destination = webDAVFileURL(profile: profile, filename: filename)
         try await ensureWebDAVDirectories(profile: profile, password: password)
 
@@ -1235,7 +999,7 @@ public actor AgentService {
                 try streams.output.writeAll(buffer)
                 totalWritten += Int64(buffer.count)
             }
-            guard totalWritten >= 1_024 else { throw DownloadError.responseTooSmall }
+            guard totalWritten >= 1_024 else { throw MediaTransferError.responseTooSmall }
             streams.output.close()
             try await delegate.waitForCompletion()
             await progressReporter.finishSuccessfully(finalTotal: expectedTotal)
@@ -1257,13 +1021,8 @@ public actor AgentService {
     ) async throws -> URL {
         let stagingDirectory = FileManager.default.temporaryDirectory.appending(path: "lustre-webdav-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: stagingDirectory) }
-        let stagedFile = try await downloadToLocalDirectory(
-            resolution: resolution,
-            quality: quality,
-            directory: stagingDirectory,
-            onProgress: onProgress
-        )
-        let destination = webDAVFileURL(profile: profile, filename: remoteFilename(title: resolution.title, mediaURL: quality.url))
+        let stagedFile = try await DirectMediaTransfer.download(quality, title: resolution.title, to: stagingDirectory, events: TransferEvents(onProgress: onProgress))
+        let destination = webDAVFileURL(profile: profile, filename: FilenamePolicy.remoteFilename(title: resolution.title, mediaURL: quality.url))
         try await ensureWebDAVDirectories(profile: profile, password: password)
         var request = URLRequest(url: destination)
         request.httpMethod = "PUT"
@@ -1301,7 +1060,7 @@ public actor AgentService {
     ) async throws -> URL {
         guard file.isFileURL,
               (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
-            throw DownloadError.invalidResponse
+            throw MediaTransferError.invalidResponse
         }
         let size = (try file.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
         await onProgress(DownloadProgress(bytesWritten: 0, totalBytes: size, phase: .uploading))
@@ -1409,22 +1168,6 @@ enum AgentServiceError: Error, LocalizedError {
         case .folderSelectionCancelled: "Folder selection was cancelled."
         case .noProviderResolved: "No provider resolved usable media from the source page."
         case .noSelectedQuality: "The requested quality was not available after resolving the source page."
-        }
-    }
-}
-
-private enum DownloadError: Error, LocalizedError {
-    case invalidURL
-    case invalidResponse
-    case unexpectedContentType
-    case responseTooSmall
-
-    var errorDescription: String? {
-        switch self {
-        case .invalidURL: "The media URL is not safe to fetch."
-        case .invalidResponse: "The provider did not return a successful media response."
-        case .unexpectedContentType: "The provider returned an HTML, JSON, or XML response instead of media."
-        case .responseTooSmall: "The provider response was too small to be a media file."
         }
     }
 }
@@ -1738,53 +1481,4 @@ private final class WebDAVUploadDelegate: NSObject, URLSessionDataDelegate, @unc
             }
         }
     }
-}
-
-final class AgentDownloadRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) {
-        guard let redirectURL = request.url ?? task.originalRequest?.url ?? response.url else {
-            completionHandler(nil)
-            return
-        }
-        completionHandler(URLSafetyPolicy.isAllowed(redirectURL) ? request : nil)
-    }
-
-}
-
-func expectedBytes(from response: HTTPURLResponse?) -> Int64? {
-    guard let response else { return nil }
-    if response.expectedContentLength > 0 { return response.expectedContentLength }
-    if let contentRange = response.value(forHTTPHeaderField: "Content-Range"),
-       let total = contentRange.split(separator: "/", maxSplits: 1).last.flatMap({ Int64($0) }),
-       total > 0 {
-        return total
-    }
-    return response.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init).flatMap { $0 > 0 ? $0 : nil }
-}
-
-func validateMediaResponse(_ response: HTTPURLResponse) throws {
-    let contentType = (response.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-    guard contentType.hasPrefix("video/") || contentType.hasPrefix("audio/") || contentType.hasPrefix("application/octet-stream") else {
-        throw DownloadError.unexpectedContentType
-    }
-}
-
-func requiresInitialRange(_ url: URL) -> Bool {
-    guard let host = url.host?.lowercased() else { return false }
-    return host == "cloudatacdn.com" || host.hasSuffix(".cloudatacdn.com") || host == "mxcontent.net" || host.hasSuffix(".mxcontent.net")
-}
-
-private func uniqueDestination(in directory: URL, title: String?, mediaURL: URL) -> URL {
-    FilenamePolicy.uniqueLocalURL(directory: directory, title: title, mediaURL: mediaURL)
-}
-
-private func remoteFilename(title: String?, mediaURL: URL) -> String {
-    FilenamePolicy.remoteFilename(title: title, mediaURL: mediaURL)
 }
