@@ -116,7 +116,7 @@ enum URLSessionHLSMaterializer {
                                 // worker parked instead of retiring so it can take the extra
                                 // slot when the controller raises the limit.
                                 if await controller.isProbingUp, queue.hasRemaining {
-                                    try? await Task.sleep(nanoseconds: 50_000_000)
+                                    try await Task.sleep(for: .milliseconds(50))
                                     continue
                                 }
                                 break
@@ -169,7 +169,8 @@ enum URLSessionHLSMaterializer {
                     }
                 }
             }
-            try await group.waitForAll()
+            // Leaving the group on the first failure cancels the other workers.
+            for try await _ in group {}
         }
         let downloaded = progress.snapshot().bytes
         log("downloaded \(totalSegments) segments (\(downloaded) bytes)")
@@ -363,7 +364,9 @@ enum URLSessionHLSMaterializer {
         return finalData.count
     }
 
-    private static func fetch(
+    /// Fetches a resource, retrying connection problems, server errors and rate limits. Any other
+    /// HTTP error is final: asking again would get the same answer.
+    static func fetch(
         _ url: URL,
         headers: [String: String],
         kind: String,
@@ -371,49 +374,46 @@ enum URLSessionHLSMaterializer {
         disallowHTML: Bool = false,
         onRateLimit: (@Sendable () async -> Void)? = nil
     ) async throws -> Data {
-        var lastError: Error?
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 60
+        for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+        var lastError: any Error = HLSMaterializationError.failed
         for attempt in 1...6 {
+            try Task.checkCancellation()
+            var delay = Double(attempt) * 0.5
             do {
-                var request = URLRequest(url: url)
-                request.timeoutInterval = 60
-                for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
                 let (data, response) = try await URLSession.shared.data(for: request)
-                guard let http = response as? HTTPURLResponse else { throw HLSMaterializationError.failed }
-                // 403 is retryable only for segment fetches (`onRateLimit != nil`) because a WAF
-                // rejection under concurrency looks like 403; playlists/keys keep their old
-                // immediate-failure behavior.
-                let forbiddenUnderLoad = http.statusCode == 403 && onRateLimit != nil
-                if http.statusCode == 429 || http.statusCode == 408 || forbiddenUnderLoad || (500...599).contains(http.statusCode) {
-                    if http.statusCode == 429 || forbiddenUnderLoad { await onRateLimit?() }
-                    let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
-                    let delay = min(max(retryAfter ?? Double(attempt) * 1.5, 0.5), 30)
-                    log("\(kind) \(url.lastPathComponent) HTTP \(http.statusCode); retry in \(String(format: "%.1f", delay))s")
-                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let contentType = response.mimeType?.lowercased() ?? ""
+                if (200...299).contains(status) {
+                    if data.count >= minimumBytes ?? 0, !(disallowHTML && contentType.contains("text/html")) { return data }
                     lastError = HLSMaterializationError.failed
-                    continue
+                } else {
+                    // A WAF rejects segments fetched too eagerly with 403, so for those it means
+                    // "slow down". For playlists and keys it means "no".
+                    let rateLimited = status == 429 || (status == 403 && onRateLimit != nil)
+                    guard rateLimited || status == 408 || (500...599).contains(status) else {
+                        log("\(kind) failed \(url.absoluteString.prefix(70)) status=\(status)")
+                        throw PermanentFailure()
+                    }
+                    if rateLimited { await onRateLimit?() }
+                    let retryAfter = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
+                    delay = min(max(retryAfter ?? Double(attempt) * 1.5, 0.5), 30)
+                    log("\(kind) \(url.lastPathComponent) HTTP \(status); retry in \(String(format: "%.1f", delay))s")
+                    lastError = HLSMaterializationError.failed
                 }
-                guard (200...299).contains(http.statusCode) else {
-                    log("\(kind) failed \(url.absoluteString.prefix(70)) status=\(http.statusCode)")
-                    throw HLSMaterializationError.failed
-                }
-                if disallowHTML,
-                   let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
-                   contentType.contains("text/html") {
-                    throw HLSMaterializationError.failed
-                }
-                if let minimumBytes, data.count < minimumBytes {
-                    throw HLSMaterializationError.failed
-                }
-                return data
-            } catch is CancellationError {
-                throw CancellationError()
+            } catch is PermanentFailure {
+                throw HLSMaterializationError.failed
             } catch {
+                try Task.checkCancellation()
                 lastError = error
-                if attempt < 6 { try? await Task.sleep(nanoseconds: UInt64(attempt) * 500_000_000) }
             }
+            if attempt < 6 { try await Task.sleep(for: .seconds(delay)) }
         }
-        throw lastError ?? HLSMaterializationError.failed
+        throw lastError
     }
+
+    private struct PermanentFailure: Error {}
 
     // MARK: - AES-128
 
