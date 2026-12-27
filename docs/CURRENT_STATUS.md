@@ -14,7 +14,7 @@ This document records the accepted behavior in the current `main` working tree, 
 - LustreStudio is a first-class Agent client. Jobs created through LustreStudio, LustreCLI, or its web application share the same durable queue and are projected into LustreStudio while it is open; Agent-owned transfers continue after LustreStudio quits.
 - The authenticated API supports durable `DELETE /v1/jobs/:id`. Missing job deletion returns HTTP 404, allowing clients to treat repeated removal as idempotent. LustreStudio can recreate a missing failed job from its stored durable source metadata when the user retries it.
 - The listener remains fixed to `127.0.0.1:63406`; all `/v1` routes require the Keychain-backed bearer token.
-- The installed per-user LaunchAgent runs release Runtime 23 with the Vidara HLS reconnect fix. Its authenticated listener and database health are confirmed with zero active jobs on `127.0.0.1:63406`. Rebuilt unsigned runtimes may require one foreground macOS Keychain approval before launchd can reuse existing Keychain material; a replaced binary may also need a LaunchAgent bootout/bootstrap because launchd caches the previous code requirement.
+- The installed per-user LaunchAgent runs Runtime 24, rebuilt from `68319a7` on 2026-12-26 with the download reliability refactor. Its listener and database health are confirmed on `127.0.0.1:63406`. The build replaced the files in `Runtime/24` because LustreStudio activates only the runtime matching its own build number and never overwrites an existing folder. The copy inside `/Applications/LustreStudio.app` is still the older build. Rebuilt unsigned runtimes may require one foreground macOS Keychain approval before launchd can reuse existing Keychain material; a replaced binary may also need a LaunchAgent bootout/bootstrap because launchd caches the previous code requirement.
 - Jobs preserve source page URLs and optional exact quality labels. Signed CDN URLs are resolved again immediately before transfer and are not persisted.
 - The scheduler fills the entitlement-controlled transfer slots from durable `queuePriority`, then creation time and UUID. New jobs append to the sequence; retry and resume preserve priority; Force Start remains the explicit bypass for only the selected queued job.
 
@@ -218,7 +218,7 @@ Real-account/manual checks that cannot be replaced by fixtures:
 
 ## Download reliability refactor (2026-12-26, not yet released)
 
-Merged to `main` from `refactor/download-runs`. LustreStudio's `LUSTRECLI_REVISION` still pins `c63e7ab`, so its DMG script needs this checkout at that commit until the pin is updated. HTTP and Cloud payloads are unchanged, apart from `413` for oversized loopback requests. The installed runtime does not include this work.
+Merged to `main` from `refactor/download-runs`. LustreStudio's `LUSTRECLI_REVISION` still pins `c63e7ab`, so its DMG script needs this checkout at that commit until the pin is updated. HTTP and Cloud payloads are unchanged, apart from `413` for oversized loopback requests. Installed locally as Runtime 24 on 2026-12-26.
 
 - Job changes are atomic and belong to a run, so progress can no longer undo a pause or cancel, and startup recovery cannot requeue a running job.
 - Pause and resume continue parallel-range downloads from their completed ranges. Final sizes and returned ranges are checked. Weak ETags are no longer sent in `If-Range`.
