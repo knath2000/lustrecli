@@ -12,3 +12,4 @@ gateway/node_modules/
 watch-cloud/node_modules/
 watch-cloud/services/resolver/dist/
 watch-cloud/services/assets-worker/.wrangler/
+.scratch/
